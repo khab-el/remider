@@ -6,6 +6,7 @@ import { createHmac } from 'node:crypto';
 import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { addDays, createReminder, localDate, openDatabase } from '../src/core.js';
 import { createGroup, createInvite, joinGroup, saveProfile } from '../src/groups.js';
 
@@ -30,11 +31,15 @@ test('shared group joins through the bot, isolates members, and notifies each pa
   const group = createGroup(db, 201, 'Семья');
   joinGroup(db, createInvite(db, group, 201), 202);
   const id = createReminder(db, -group, { title: 'Корм', intervalDays: 5, dueDate: today });
+  const year = Number(today.slice(0, 4));
+  const insertCompletion = db.prepare('INSERT INTO completions (reminder_id, completed_date, completed_by) VALUES (?, ?, ?)');
+  insertCompletion.run(id, `${year - 1}-12-31`, 202);
+  insertCompletion.run(id, `${year + 1}-01-01`, 202);
   db.close();
   const child = spawn(process.execPath, ['--import', './test-support/mock-telegram.js', 'src/server.js'], {
     cwd: new URL('..', import.meta.url),
     env: { ...process.env, BOT_TOKEN: 'test-token', WEB_APP_URL: 'https://example.com', DATABASE_PATH: database,
-      TELEGRAM_LOG: telegramLog, TELEGRAM_UPDATES: updates, TELEGRAM_BOT_USERNAME: 'example_bot',
+      TELEGRAM_LOG: telegramLog, TELEGRAM_UPDATES: updates, TELEGRAM_BOT_USERNAME: 'example_bot', TELEGRAM_GETME_FAILURES: '1',
       TIME_ZONE: 'UTC', NOTIFY_TIME: '00:00', PORT: '0' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -89,13 +94,17 @@ test('shared group joins through the bot, isolates members, and notifies each pa
   const shared = await (await request('/api/reminders', 201, {}, group)).json();
   assert.equal(shared.reminders[0].is_checked, 1);
   assert.equal(shared.completions[0].completed_by, 202);
-  assert.equal(shared.stats.total, 1);
-  assert.equal(shared.stats.members.find(member => member.user_id === 202).completed, 1);
+  assert.equal(shared.completions.length, 1);
+  assert.equal(shared.stats.total, 3);
+  assert.equal(shared.stats.members.find(member => member.user_id === 202).completed, 3);
   assert.equal((await request(`/api/reminders/${id}/complete`, 201, {
     method: 'POST', body: JSON.stringify({ dueDate: today, version: 0 }),
   }, group)).status, 400);
   assert.equal((await request(`/api/reminders/${id}`, 203, { method: 'DELETE' }, group)).status, 403);
   assert.equal((await request(`/api/groups/${group}`, 202, { method: 'DELETE' })).status, 400);
+  const failedInvite = await request(`/api/groups/${group}/invite`, 202, { method: 'POST' });
+  assert.equal(failedInvite.status, 503);
+  assert.match((await failedInvite.json()).error, /Не удалось получить данные бота/);
   const inviteResponse = await request(`/api/groups/${group}/invite`, 202, { method: 'POST' });
   assert.equal(inviteResponse.status, 201);
   const inviteUrl = new URL((await inviteResponse.json()).url);
@@ -142,6 +151,10 @@ test('HTTP API isolates users, completes reminders once, and sends due notificat
   const overdueId = createReminder(db, 103, { title: 'Просроченное дело', intervalDays: 5, dueDate: addDays(today, -2) });
   const alreadyNotifiedId = createReminder(db, 104, { title: 'Уже напомнили', intervalDays: 5, dueDate: addDays(today, -1) });
   createReminder(db, 105, { title: 'Будущее дело', intervalDays: 5, dueDate: addDays(today, 1) });
+  const year = Number(today.slice(0, 4));
+  const historyId = createReminder(db, 108, { title: 'История', intervalDays: 5, dueDate: addDays(today, 30) });
+  const insertHistory = db.prepare('INSERT INTO completions (reminder_id, completed_date) VALUES (?, ?)');
+  for (const date of [`${year - 1}-12-31`, `${year}-01-01`, `${year}-12-31`, `${year + 1}-01-01`]) insertHistory.run(historyId, date);
   db.prepare('UPDATE reminders SET notified_date = ? WHERE id = ?').run(addDays(today, -1), overdueId);
   db.prepare('UPDATE reminders SET notified_date = ? WHERE id = ?').run(today, alreadyNotifiedId);
   db.close();
@@ -182,6 +195,11 @@ test('HTTP API isolates users, completes reminders once, and sends due notificat
   assert.equal((await fetch(base + '/api/reminders')).status, 401);
   assert.equal((await fetch(base + '/api/reminders', { headers: { 'x-telegram-init-data': auth(102).replace('102', '101') } })).status, 401);
   assert.deepEqual((await (await request('/api/reminders', 102)).json()).reminders, []);
+  const history = await (await request('/api/reminders', 108)).json();
+  assert.deepEqual(history.completions.map(item => item.completed_date), [`${year}-12-31`, `${year}-01-01`]);
+  const persisted = new DatabaseSync(database, { readOnly: true });
+  assert.equal(persisted.prepare('SELECT COUNT(*) AS count FROM completions WHERE reminder_id = ?').get(historyId).count, 4);
+  persisted.close();
   const foreignOrigin = await fetch(base + '/api/reminders', { method: 'POST', headers: {
     'x-telegram-init-data': auth(101), 'content-type': 'application/json', origin: 'https://other.example',
   }, body: JSON.stringify({ title: 'Не должно сохраниться', intervalDays: 1, dueDate: today }) });

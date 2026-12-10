@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { InputError, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, openDatabase, resetDueRoutines, saveCategory, saveSettings, scheduledNotification, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from './core.js';
+import { InputError, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, openDatabase, resetDueRoutines, routineStatistics, saveCategory, saveSettings, scheduledNotification, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from './core.js';
 import { createGroup, createInvite, deleteGroup, groupStats, joinGroup, leaveGroup, listGroups, requireMembership, saveProfile } from './groups.js';
 import { RateLimiter } from './rate-limit.js';
 
@@ -32,9 +32,9 @@ const maxBodyBytes = 16384;
 class PayloadTooLargeError extends InputError {}
 class UnsupportedMediaTypeError extends InputError {}
 
-async function telegram(method, body) {
+async function telegram(method, body, signal) {
   const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal,
   });
   const result = await response.json();
   if (!response.ok || !result.ok) throw new Error(`Telegram ${method}: ${result.description || response.status}`);
@@ -45,7 +45,7 @@ const keyboard = { inline_keyboard: [[{ text: 'Открыть напоминан
 let botUsername;
 async function getBotUsername() {
   if (!botUsername) {
-    const bot = await telegram('getMe', {});
+    const bot = await telegram('getMe', {}, AbortSignal.timeout(10000));
     if (typeof bot.username !== 'string' || !/^[A-Za-z0-9_]{5,32}$/.test(bot.username)) throw new Error('Telegram did not return a valid bot username');
     botUsername = bot.username;
   }
@@ -225,7 +225,13 @@ async function handle(req, res) {
       if (req.method === 'POST' && groupId && groupMatch[2] === 'invite') {
         requireMembership(db, groupId, userId);
         if (demoMode) throw new InputError('Приглашения доступны только в Telegram');
-        const username = await getBotUsername();
+        let username;
+        try {
+          username = await getBotUsername();
+        } catch (error) {
+          console.error('Telegram getMe failed:', error);
+          return respond(res, 503, { error: 'Не удалось получить данные бота из Telegram. Проверьте токен и подключение сервера к Telegram, затем повторите.' });
+        }
         const invite = createInvite(db, groupId, userId);
         return respond(res, 201, { url: `https://t.me/${username}?start=g_${invite}` });
       }
@@ -269,15 +275,19 @@ async function handle(req, res) {
       FROM reminders WHERE user_id = ? ORDER BY due_date, id`).all(scopeId);
     const steps = db.prepare(`SELECT s.id, s.reminder_id, s.title, s.is_checked FROM routine_steps s
       JOIN reminders r ON r.id = s.reminder_id WHERE r.user_id = ? ORDER BY s.position, s.id`).all(scopeId);
+    const routineStats = new Map(routineStatistics(db, scopeId, today).map(({ id, week, streak }) => [id, { week, streak }]));
     for (const reminder of reminders) {
       reminder.weekdays = JSON.parse(reminder.weekdays);
       reminder.steps = steps.filter(step => step.reminder_id === reminder.id);
+      if (reminder.kind === 'routine') reminder.stats = routineStats.get(reminder.id);
     }
     const categories = db.prepare('SELECT id, name, color FROM categories WHERE user_id = ? ORDER BY name').all(scopeId);
+    const year = Number(today.slice(0, 4));
     const completions = db.prepare(`SELECT c.id, c.reminder_id, c.completed_date, c.scheduled_date, c.completed_by,
       p.display_name AS completed_by_name, r.title, r.group_name, r.kind FROM completions c
       JOIN reminders r ON r.id = c.reminder_id LEFT JOIN telegram_profiles p ON p.user_id = c.completed_by
-      WHERE r.user_id = ? ORDER BY c.completed_date DESC, c.id DESC`).all(scopeId);
+      WHERE r.user_id = ? AND c.completed_date >= ? AND c.completed_date < ?
+      ORDER BY c.completed_date DESC, c.id DESC`).all(scopeId, `${year}-01-01`, `${year + 1}-01-01`);
     const groups = listGroups(db, userId);
     const stats = scopeId < 0 ? groupStats(db, -scopeId, userId) : null;
     return respond(res, 200, { reminders, completions, categories, today, settings, groups, stats, userId, demo: demoMode });

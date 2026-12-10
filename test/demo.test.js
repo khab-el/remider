@@ -85,6 +85,7 @@ test('demo works without Telegram, isolates data, and rejects non-local origins'
   data = await (await fetch(`${base}/api/reminders`)).json();
   let routine = data.reminders.find(reminder => reminder.id === routineId);
   assert.equal(routine.reminder_time, '10:30');
+  assert.deepEqual(routine.stats, { week: 0, streak: 0 });
   for (const step of routine.steps) {
     assert.equal((await fetch(`${base}/api/routines/${routineId}/steps/${step.id}`, {
       method: 'POST', headers, body: JSON.stringify({ checked: true, version: routine.version }),
@@ -93,6 +94,7 @@ test('demo works without Telegram, isolates data, and rejects non-local origins'
     routine = data.reminders.find(reminder => reminder.id === routineId);
   }
   assert.equal(routine.is_checked, 1);
+  assert.deepEqual(routine.stats, { week: 1, streak: 1 });
   assert.equal(data.completions.filter(completion => completion.reminder_id === routineId).length, 1);
   assert.equal((await fetch(`${base}/api/reminders/${routineId}/uncheck`, {
     method: 'POST', headers, body: JSON.stringify({ dueDate: routine.due_date, version: routine.version }),

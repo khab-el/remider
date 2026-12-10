@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { addDays, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, openDatabase, resetDueRoutines, saveCategory, saveSettings, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from '../src/core.js';
+import { addDays, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, openDatabase, resetDueRoutines, routineStatistics, saveCategory, saveSettings, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from '../src/core.js';
 
 test('completion restarts the interval from the actual local completion date', () => {
   const db = openDatabase(':memory:');
@@ -122,14 +122,20 @@ test('existing databases migrate without deleting reminder history', async () =>
       group_name TEXT NOT NULL DEFAULT '', interval_days INTEGER NOT NULL, due_date TEXT NOT NULL, notified_date TEXT);
       CREATE TABLE completions (id INTEGER PRIMARY KEY, reminder_id INTEGER NOT NULL REFERENCES reminders(id) ON DELETE CASCADE,
       completed_date TEXT NOT NULL);
+      CREATE TABLE routine_steps (id INTEGER PRIMARY KEY, reminder_id INTEGER NOT NULL REFERENCES reminders(id) ON DELETE CASCADE,
+      title TEXT NOT NULL, is_checked INTEGER NOT NULL DEFAULT 0);
       INSERT INTO reminders VALUES (1, 1, 'Дело', 'Дом', 5, '2026-01-12', NULL);
-      INSERT INTO completions VALUES (1, 1, '2026-01-07');`);
+      INSERT INTO completions VALUES (1, 1, '2026-01-07');
+      INSERT INTO routine_steps VALUES (1, 1, 'Шаг', 1);`);
     old.close();
     const db = openDatabase(path);
     assert.equal(db.prepare('SELECT is_checked FROM reminders').get().is_checked, 0);
     assert.deepEqual({ ...db.prepare('SELECT completed_date, scheduled_date FROM completions').get() },
       { completed_date: '2026-01-07', scheduled_date: null });
     assert.equal(db.prepare('SELECT name FROM categories WHERE user_id = 1').get().name, 'Дом');
+    assert.equal(db.prepare('SELECT position FROM routine_steps').get().position, 0);
+    assert.match(db.prepare('EXPLAIN QUERY PLAN SELECT * FROM completions WHERE reminder_id = ? AND completed_by = ?')
+      .all(1, 1).map(row => row.detail).join(' '), /SEARCH completions USING INDEX completions_reminder_actor/);
     db.close();
     const reopened = openDatabase(path);
     assert.equal(reopened.prepare('SELECT COUNT(*) AS count FROM completions').get().count, 1);
@@ -137,6 +143,52 @@ test('existing databases migrate without deleting reminder history', async () =>
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('indexes support scoped lists, history, routine resets and group invitations', () => {
+  const db = openDatabase(':memory:');
+  const plan = (sql, ...args) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map(row => row.detail).join(' | ');
+  const list = plan('SELECT id, title FROM reminders WHERE user_id = ? ORDER BY due_date, id', 1);
+  assert.match(list, /SEARCH reminders USING INDEX reminders_user_due/);
+  assert.doesNotMatch(list, /TEMP B-TREE/);
+  assert.match(plan(`SELECT c.id FROM completions c JOIN reminders r ON r.id = c.reminder_id
+    WHERE r.user_id = ? AND c.completed_date >= ? AND c.completed_date < ?
+    ORDER BY c.completed_date DESC, c.id DESC`, 1, '2026-01-01', '2027-01-01'),
+  /SEARCH c USING (?:COVERING )?INDEX completions_reminder_date/);
+  assert.match(plan(`SELECT s.id FROM routine_steps s JOIN reminders r ON r.id = s.reminder_id
+    WHERE r.user_id = ? ORDER BY s.position, s.id`, 1), /SEARCH s USING (?:COVERING )?INDEX routine_steps_reminder_position/);
+  assert.match(plan(`SELECT id FROM reminders WHERE user_id = ? AND kind = 'routine' AND repeat_mode != 'once'
+    AND is_checked = 1 AND due_date <= ?`, 1, '2026-01-15'), /SEARCH reminders USING INDEX reminders_routine_due/);
+  assert.match(plan(`SELECT c.id FROM completions c WHERE c.completed_by = ?
+    AND c.reminder_id IN (SELECT id FROM reminders WHERE user_id = ?)`, 1, -1), /SEARCH c USING (?:COVERING )?INDEX completions_reminder_actor/);
+  assert.match(plan('DELETE FROM group_invites WHERE expires_at <= ?', 1), /SEARCH group_invites USING (?:COVERING )?INDEX group_invites_expiry/);
+  assert.match(plan('DELETE FROM group_invites WHERE group_id = ? AND created_by = ?', 1, 1),
+    /SEARCH group_invites USING (?:COVERING )?INDEX group_invites_group_creator/);
+  db.close();
+});
+
+test('routine statistics include previous years, count each day once, and respect gaps and scope', () => {
+  const db = openDatabase(':memory:');
+  const create = (userId, title) => createReminder(db, userId, {
+    title, kind: 'routine', steps: ['Шаг'], intervalDays: 1, dueDate: '2027-01-02',
+  });
+  const streak = create(1, 'Серия');
+  const yesterday = create(1, 'Вчера');
+  const gap = create(1, 'Пропуск');
+  const other = create(2, 'Чужая');
+  const insert = db.prepare('INSERT INTO completions (reminder_id, completed_date) VALUES (?, ?)');
+  for (const date of ['2026-12-29', '2026-12-30', '2026-12-31', '2027-01-01', '2027-01-01', '2027-01-02', '2027-01-03']) insert.run(streak, date);
+  for (const date of ['2026-12-31', '2027-01-01']) insert.run(yesterday, date);
+  insert.run(gap, '2026-12-30');
+  insert.run(other, '2027-01-02');
+  const stats = routineStatistics(db, 1, '2027-01-02').map(row => ({ ...row }));
+  assert.deepEqual(stats, [
+    { id: streak, week: 5, streak: 5 },
+    { id: yesterday, week: 2, streak: 2 },
+    { id: gap, week: 1, streak: 0 },
+  ]);
+  assert.deepEqual(routineStatistics(db, 2, '2027-01-02').map(row => ({ ...row })), [{ id: other, week: 1, streak: 1 }]);
+  db.close();
 });
 
 test('dates account for local day, month and leap year boundaries', () => {

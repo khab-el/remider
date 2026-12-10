@@ -152,6 +152,15 @@ export function openDatabase(path) {
   if (!db.prepare('PRAGMA table_info(group_invites)').all().some(column => column.name === 'used_by')) {
     db.exec('ALTER TABLE group_invites ADD COLUMN used_by INTEGER');
   }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS reminders_user_due ON reminders(user_id, due_date);
+    CREATE INDEX IF NOT EXISTS reminders_routine_due ON reminders(user_id, kind, is_checked, due_date);
+    CREATE INDEX IF NOT EXISTS completions_reminder_actor ON completions(reminder_id, completed_by);
+    CREATE INDEX IF NOT EXISTS completions_reminder_date ON completions(reminder_id, completed_date);
+    CREATE INDEX IF NOT EXISTS routine_steps_reminder_position ON routine_steps(reminder_id, position);
+    CREATE INDEX IF NOT EXISTS group_invites_group_creator ON group_invites(group_id, created_by);
+    CREATE INDEX IF NOT EXISTS group_invites_expiry ON group_invites(expires_at);
+  `);
   db.exec(`INSERT OR IGNORE INTO categories (user_id, name)
     SELECT DISTINCT user_id, group_name FROM reminders WHERE group_name != ''`);
   return db;
@@ -160,6 +169,20 @@ export function openDatabase(path) {
 export function getSettings(db, userId, defaults) {
   const row = db.prepare('SELECT notify_time, time_zone FROM user_settings WHERE user_id = ?').get(userId);
   return row ? { notifyTime: row.notify_time, timeZone: row.time_zone } : { ...defaults };
+}
+
+export function routineStatistics(db, userId, today) {
+  return db.prepare(`SELECT r.id,
+    (SELECT COUNT(DISTINCT c.completed_date) FROM completions c
+      WHERE c.reminder_id = r.id AND c.completed_date BETWEEN ? AND ?) AS week,
+    (WITH RECURSIVE streak(day) AS (
+      SELECT CASE WHEN EXISTS (SELECT 1 FROM completions c WHERE c.reminder_id = r.id AND c.completed_date = ?)
+        THEN ? ELSE ? END
+      UNION ALL SELECT date(day, '-1 day') FROM streak
+        WHERE EXISTS (SELECT 1 FROM completions c WHERE c.reminder_id = r.id AND c.completed_date = streak.day)
+    ) SELECT COUNT(*) - 1 FROM streak) AS streak
+    FROM reminders r WHERE r.user_id = ? AND r.kind = 'routine'`)
+    .all(addDays(today, -6), today, today, today, addDays(today, -1), userId);
 }
 
 export function saveSettings(db, userId, input) {

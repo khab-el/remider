@@ -1,6 +1,7 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 
 const originalFetch = globalThis.fetch;
+let getMeFailures = Number(process.env.TELEGRAM_GETME_FAILURES || 0);
 globalThis.fetch = async (url, options) => {
   if (!String(url).startsWith('https://api.telegram.org/')) return originalFetch(url, options);
   if (String(url).endsWith('/getUpdates')) {
@@ -9,6 +10,10 @@ globalThis.fetch = async (url, options) => {
     const offset = JSON.parse(options.body).offset;
     const updates = JSON.parse(readFileSync(process.env.TELEGRAM_UPDATES, 'utf8')).filter(update => update.update_id >= offset);
     return new Response(JSON.stringify({ ok: true, result: updates }), { status: 200 });
+  }
+  if (String(url).endsWith('/getMe') && getMeFailures > 0) {
+    getMeFailures--;
+    return new Response(JSON.stringify({ ok: false, description: 'Unavailable' }), { status: 503 });
   }
   if (String(url).endsWith('/getMe') && process.env.TELEGRAM_BOT_USERNAME) {
     return new Response(JSON.stringify({ ok: true, result: { username: process.env.TELEGRAM_BOT_USERNAME } }), { status: 200 });

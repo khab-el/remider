@@ -27,6 +27,7 @@ let selectedDate = '';
 let month = '';
 let settingsInitialized = false;
 let reloadSequence = 0;
+const groupInvitations = new Map();
 
 function showError(message) {
   const element = $('#error');
@@ -223,6 +224,7 @@ function renderOverview() {
 }
 
 function renderCalendar() {
+  $('#calendar-history-note').textContent = `Выполнения показаны только за ${state.today.slice(0, 4)} год.`;
   const [year, monthNumber] = month.split('-').map(Number);
   $('#month-label').textContent = new Intl.DateTimeFormat('ru-RU', { month: 'long', year: 'numeric', timeZone: 'UTC' })
     .format(new Date(Date.UTC(year, monthNumber - 1, 1)));
@@ -248,25 +250,6 @@ function renderCalendar() {
   for (const { reminder, completion, forecast } of entries) {
     summary.append(text('p', `${completion ? '✓' : '○'} ${reminder.title}${reminder.group_name ? ` · ${reminder.group_name}` : ''}${forecast ? ' · прогноз' : ''}`));
   }
-}
-
-function routineStats(reminder) {
-  const days = new Set(state.completions.filter(item => item.reminder_id === reminder.id).map(item => item.completed_date));
-  const date = new Date(`${state.today}T00:00:00Z`);
-  const dayKey = () => date.toISOString().slice(0, 10);
-  let week = 0;
-  for (let i = 0; i < 7; i++) {
-    if (days.has(dayKey())) week++;
-    date.setUTCDate(date.getUTCDate() - 1);
-  }
-  const cursor = new Date(`${state.today}T00:00:00Z`);
-  if (!days.has(cursor.toISOString().slice(0, 10))) cursor.setUTCDate(cursor.getUTCDate() - 1);
-  let streak = 0;
-  while (days.has(cursor.toISOString().slice(0, 10))) {
-    streak++;
-    cursor.setUTCDate(cursor.getUTCDate() - 1);
-  }
-  return { week, streak };
 }
 
 function renderRoutines() {
@@ -299,7 +282,7 @@ function routineCard(reminder, mode, completion = null) {
     edit.addEventListener('click', () => openForm(reminder));
     heading.append(title, edit);
     card.append(heading);
-    const stats = routineStats(reminder);
+    const stats = reminder.stats;
     card.append(text('div', `Последние 7 дней: ${stats.week} · Серия: ${stats.streak} дн.`, 'routine-stats'));
     if (mode === 'forecast') card.append(text('div', 'Прогноз повтора — пока нельзя выполнить', 'item-detail'));
     const steps = document.createElement('div');
@@ -367,6 +350,7 @@ async function removeReminder(reminder) {
 }
 
 function renderHistory() {
+  $('#history-period').textContent = `Выполнено за ${state.today.slice(0, 4)} год`;
   const root = $('#history-list');
   root.replaceChildren();
   if (!state.completions.length) root.append(text('p', 'Здесь появятся выполненные дела и рутины', 'empty'));
@@ -450,27 +434,29 @@ function renderGroups() {
     open.addEventListener('click', () => switchGroup(String(group.id)));
     const invite = text('button', 'Пригласить', 'edit-button');
     invite.type = 'button';
+    const invitation = groupInvitations.get(group.id) ?? { pending: false, url: '', error: '' };
+    groupInvitations.set(group.id, invitation);
+    invite.disabled = invitation.pending;
     invite.addEventListener('click', async () => {
-      invite.disabled = true;
+      invitation.pending = true;
+      invitation.error = '';
+      renderGroups();
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15000);
       try {
-        const result = await api(`/api/groups/${group.id}/invite`, { method: 'POST' });
-        const field = document.createElement('input');
-        field.readOnly = true;
-        field.value = result.url;
-        field.setAttribute('aria-label', 'Одноразовая ссылка-приглашение');
-        const note = text('p', 'Одноразовая ссылка действует 7 дней. Передайте её одному участнику.', 'hint');
-        const share = text('button', 'Поделиться в Telegram', 'edit-button');
-        share.type = 'button';
-        share.addEventListener('click', () => {
-          const url = `https://t.me/share/url?url=${encodeURIComponent(result.url)}`;
-          if (tg?.openTelegramLink) tg.openTelegramLink(url);
-          else window.open(url, '_blank', 'noopener,noreferrer');
+        const result = await api(`/api/groups/${group.id}/invite`, {
+          method: 'POST', signal: controller.signal,
         });
-        const linkArea = card.querySelector('.invite-area');
-        linkArea.replaceChildren(note, field, share);
-        showError('');
-      } catch (error) { showError(error.message); }
-      finally { invite.disabled = false; }
+        invitation.url = result.url;
+      } catch (error) {
+        invitation.error = error.name === 'AbortError'
+          ? 'Сервер не ответил. Проверьте соединение и попробуйте ещё раз.'
+          : error.message;
+      } finally {
+        clearTimeout(timeout);
+        invitation.pending = false;
+        renderGroups();
+      }
     });
     const owner = group.owner_id === state.userId;
     const remove = text('button', owner ? 'Удалить группу' : 'Выйти', 'delete-text');
@@ -489,6 +475,27 @@ function renderGroups() {
     actions.append(open, invite, remove);
     const inviteArea = document.createElement('div');
     inviteArea.className = 'invite-area';
+    if (invitation.pending) inviteArea.append(text('p', 'Создаём приглашение…', 'hint'));
+    if (invitation.error) {
+      const error = text('p', invitation.error, 'error');
+      error.setAttribute('role', 'alert');
+      inviteArea.append(error);
+    }
+    if (invitation.url) {
+      const field = document.createElement('input');
+      field.readOnly = true;
+      field.value = invitation.url;
+      field.setAttribute('aria-label', 'Одноразовая ссылка-приглашение');
+      const note = text('p', 'Одноразовая ссылка действует 7 дней. Передайте её одному участнику.', 'hint');
+      const share = text('button', 'Поделиться в Telegram', 'edit-button');
+      share.type = 'button';
+      share.addEventListener('click', () => {
+        const url = `https://t.me/share/url?url=${encodeURIComponent(invitation.url)}`;
+        if (tg?.openTelegramLink) tg.openTelegramLink(url);
+        else window.open(url, '_blank', 'noopener,noreferrer');
+      });
+      inviteArea.append(note, field, share);
+    }
     card.append(info, actions, inviteArea);
     root.append(card);
   }
