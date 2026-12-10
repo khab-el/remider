@@ -2,16 +2,69 @@ services:
   reminder:
     build: .
     restart: unless-stopped
-    ports:
-      - "127.0.0.1:3000:3000"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     environment:
       BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN in .env}
-      WEB_APP_URL: ${WEB_APP_URL:?Set WEB_APP_URL in .env}
+      WEB_APP_URL: https://${APP_DOMAIN:?Set APP_DOMAIN in .env}
       TIME_ZONE: ${TIME_ZONE:-Europe/Moscow}
       NOTIFY_TIME: ${NOTIFY_TIME:-09:00}
       DATABASE_PATH: /app/data/reminder.sqlite
+      LISTEN_HOST: 0.0.0.0
     volumes:
       - reminder-data:/app/data
 
+  nginx:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?Set APP_DOMAIN in .env}
+    entrypoint: ["/bin/sh", "/opt/reminder/nginx-start.sh"]
+    tmpfs:
+      - /etc/nginx/conf.d
+      - /var/cache/nginx
+      - /var/run
+    volumes:
+      - ./deploy:/opt/reminder:ro
+      - acme-webroot:/var/www/certbot:ro
+      - letsencrypt:/etc/letsencrypt:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null --header=\"Host: $$APP_DOMAIN\" http://127.0.0.1/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      - reminder
+
+  certbot:
+    image: certbot/certbot:v5.1.0
+    restart: unless-stopped
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?Set APP_DOMAIN in .env}
+      LETSENCRYPT_EMAIL: ${LETSENCRYPT_EMAIL:?Set LETSENCRYPT_EMAIL in .env}
+    entrypoint: ["/bin/sh", "/opt/reminder/certbot-start.sh"]
+    volumes:
+      - ./deploy:/opt/reminder:ro
+      - acme-webroot:/var/www/certbot
+      - letsencrypt:/etc/letsencrypt
+    depends_on:
+      nginx:
+        condition: service_healthy
+
 volumes:
   reminder-data:
+  acme-webroot:
+  letsencrypt:

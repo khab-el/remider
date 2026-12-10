@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { request as httpRequest } from 'node:http';
 import { createHmac } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -56,10 +57,36 @@ test('HTTP API isolates users, completes reminders once, and sends due notificat
   const request = (path, userId, options = {}) => fetch(base + path, {
     ...options, headers: { 'x-telegram-init-data': auth(userId), 'content-type': 'application/json' },
   });
-  assert.equal((await fetch(base + '/')).status, 200);
+  const html = await fetch(base + '/');
+  assert.equal(html.status, 200);
+  assert.equal(html.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(html.headers.get('referrer-policy'), 'no-referrer');
+  assert.match(html.headers.get('content-security-policy'), /frame-ancestors 'self' https:\/\/web\.telegram\.org/);
+  assert.match(html.headers.get('content-security-policy'), /script-src 'self' https:\/\/telegram\.org/);
   assert.equal((await fetch(base + '/api/reminders')).status, 401);
   assert.equal((await fetch(base + '/api/reminders', { headers: { 'x-telegram-init-data': auth(102).replace('102', '101') } })).status, 401);
   assert.deepEqual((await (await request('/api/reminders', 102)).json()).reminders, []);
+  const foreignOrigin = await fetch(base + '/api/reminders', { method: 'POST', headers: {
+    'x-telegram-init-data': auth(101), 'content-type': 'application/json', origin: 'https://other.example',
+  }, body: JSON.stringify({ title: 'Не должно сохраниться', intervalDays: 1, dueDate: today }) });
+  assert.equal(foreignOrigin.status, 403);
+  const wrongContentType = await fetch(base + '/api/reminders', { method: 'POST', headers: {
+    'x-telegram-init-data': auth(101), 'content-type': 'text/plain',
+  }, body: '{}' });
+  assert.equal(wrongContentType.status, 415);
+  const oversized = await fetch(base + '/api/reminders', { method: 'POST', headers: {
+    'x-telegram-init-data': auth(101), 'content-type': 'application/json', origin: 'https://example.com',
+  }, body: JSON.stringify({ title: 'я'.repeat(8200) }) });
+  assert.equal(oversized.status, 413);
+  const chunkedStatus = await new Promise((resolve, reject) => {
+    const req = httpRequest(`${base}/api/reminders`, { method: 'POST', headers: {
+      'x-telegram-init-data': auth(101), 'content-type': 'application/json',
+    } }, response => { response.resume(); response.on('end', () => resolve(response.statusCode)); });
+    req.on('error', reject);
+    req.write('a'.repeat(9000));
+    req.end('b'.repeat(9000));
+  });
+  assert.equal(chunkedStatus, 413);
   const list = await (await request('/api/reminders', 101)).json();
   assert.equal(list.reminders.length, 1);
   const id = list.reminders[0].id;
@@ -103,6 +130,11 @@ test('HTTP API isolates users, completes reminders once, and sends due notificat
   assert.deepEqual((await (await request('/api/reminders', 102)).json()).settings, { notifyTime: '00:00', timeZone: 'UTC' });
   assert.equal((await request('/api/settings', 101, { method: 'PUT', body: JSON.stringify({ notifyTime: '20:00', timeZone: 'invalid' }) })).status, 400);
   assert.deepEqual((await (await request('/api/reminders', 101)).json()).settings, settings);
+  for (let i = 0; i < 120; i++) assert.equal((await request('/api/reminders', 106)).status, 200);
+  const limited = await request('/api/reminders', 106);
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('retry-after')) > 0);
+  assert.equal((await request('/api/reminders', 107)).status, 200);
   const sent = (await readFile(telegramLog, 'utf8')).trim().split('\n').map(JSON.parse);
   assert.equal(sent.length, 2);
   assert.match(sent.find(message => message.body.chat_id === 101).body.text, /Сегодня: На сегодня/);
