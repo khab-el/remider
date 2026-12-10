@@ -27,6 +27,39 @@ test('completion can be early, and another user cannot complete it', () => {
   db.close();
 });
 
+test('one-time tasks stop notifications and can be undone days later', () => {
+  const db = openDatabase(':memory:');
+  const id = createReminder(db, 1, { title: 'Один раз', repeatMode: 'once', dueDate: '2026-01-05' });
+  const defaults = { notifyTime: '09:00', timeZone: 'UTC' };
+  db.prepare('UPDATE reminders SET notified_date = ? WHERE id = ?').run('2026-01-07', id);
+  assert.equal(completeReminder(db, 1, id, '2026-01-05', '2026-01-07', 0), '2026-01-05');
+  assert.deepEqual(dueNotifications(db, new Date('2026-01-10T10:00:00Z'), defaults), []);
+  assert.throws(() => completeReminder(db, 1, id, '2026-01-05', '2026-01-10', 1, true), /Одноразовое/);
+  assert.equal(db.prepare('SELECT completed_date FROM completions WHERE reminder_id = ?').get(id).completed_date, '2026-01-07');
+  uncheckReminder(db, 1, id, '2026-01-05', '2026-01-10', 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM completions WHERE reminder_id = ?').get(id).count, 0);
+  assert.equal(db.prepare('SELECT notified_date FROM reminders WHERE id = ?').get(id).notified_date, '2026-01-07');
+  assert.equal(dueNotifications(db, new Date('2026-01-10T10:00:00Z'), defaults).length, 1);
+  db.close();
+});
+
+test('one-time routines do not reset and undo restores the last step', () => {
+  const db = openDatabase(':memory:');
+  const id = createReminder(db, 1, { title: 'Один раз', kind: 'routine', steps: ['Первый', 'Второй'],
+    repeatMode: 'once', dueDate: '2026-01-05' });
+  const steps = db.prepare('SELECT id FROM routine_steps WHERE reminder_id = ? ORDER BY position').all(id);
+  toggleRoutineStep(db, 1, id, steps[0].id, true, 0, '2026-01-07');
+  toggleRoutineStep(db, 1, id, steps[1].id, true, 1, '2026-01-07');
+  resetDueRoutines(db, 1, '2026-01-10');
+  assert.deepEqual(db.prepare('SELECT is_checked FROM routine_steps WHERE reminder_id = ? ORDER BY position').all(id).map(row => row.is_checked), [1, 1]);
+  assert.throws(() => toggleRoutineStep(db, 1, id, steps[0].id, true, 2, '2026-01-10', true, '2026-01-05'), /Одноразовая/);
+  assert.deepEqual(dueNotifications(db, new Date('2026-01-10T10:00:00Z'), { notifyTime: '09:00', timeZone: 'UTC' }), []);
+  uncheckReminder(db, 1, id, '2026-01-05', '2026-01-10', 2);
+  assert.deepEqual(db.prepare('SELECT is_checked FROM routine_steps WHERE reminder_id = ? ORDER BY position').all(id).map(row => row.is_checked), [1, 0]);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM completions WHERE reminder_id = ?').get(id).count, 0);
+  db.close();
+});
+
 test('a subsequent task cycle can be completed early without deleting the previous completion', () => {
   const db = openDatabase(':memory:');
   const id = createReminder(db, 1, { title: 'Дело', intervalDays: 1, dueDate: '2026-01-05' });

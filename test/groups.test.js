@@ -1,0 +1,86 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { addDays, completeReminder, createReminder, dueNotifications, openDatabase, saveSettings, toggleRoutineStep, uncheckReminder } from '../src/core.js';
+import { createGroup, createInvite, deleteGroup, groupStats, joinGroup, leaveGroup, listGroups, requireMembership, saveProfile } from '../src/groups.js';
+
+test('one-use invitations enforce membership, expiry, ownership and preserve personal data', () => {
+  const db = openDatabase(':memory:');
+  saveProfile(db, { id: 1, first_name: 'Аня' });
+  const group = createGroup(db, 1, 'Дом');
+  const invite = createInvite(db, group, 1, 1000);
+  assert.throws(() => createInvite(db, group, 2), /нет доступа/);
+  assert.equal(joinGroup(db, invite, 1, 2000).joined, false);
+  assert.equal(joinGroup(db, invite, 2, 2000).joined, true);
+  assert.equal(joinGroup(db, invite, 2, 2000).joined, false);
+  assert.throws(() => joinGroup(db, invite, 3, 2000), /недействительно/);
+  const expired = createInvite(db, group, 2, 1000);
+  assert.throws(() => joinGroup(db, expired, 3, 1000 + 7 * 86400000), /истекло/);
+  assert.equal(listGroups(db, 2)[0].member_count, 2);
+  const personal = createReminder(db, 1, { title: 'Личное', intervalDays: 2, dueDate: '2026-01-01' });
+  createReminder(db, -group, { title: 'Общее', intervalDays: 2, dueDate: '2026-01-01' });
+  assert.throws(() => deleteGroup(db, group, 2), /создатель/);
+  assert.throws(() => leaveGroup(db, group, 1), /Создатель/);
+  const revoked = createInvite(db, group, 2, 1000);
+  leaveGroup(db, group, 2);
+  assert.throws(() => joinGroup(db, invite, 2, 2000), /недействительно/);
+  assert.throws(() => requireMembership(db, group, 2), /нет доступа/);
+  assert.throws(() => joinGroup(db, revoked, 3, 2000), /недействительно/);
+  deleteGroup(db, group, 1);
+  assert.equal(db.prepare('SELECT title FROM reminders WHERE id = ?').get(personal).title, 'Личное');
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM reminders WHERE user_id = ?').get(-group).count, 0);
+  db.close();
+});
+
+test('shared completion records the actor and notification deliveries remain per member and cycle', () => {
+  const db = openDatabase(':memory:');
+  const defaults = { notifyTime: '09:00', timeZone: 'UTC' };
+  saveProfile(db, { id: 1, first_name: 'Аня' });
+  saveProfile(db, { id: 2, first_name: 'Борис' });
+  const group = createGroup(db, 1, 'Дом');
+  joinGroup(db, createInvite(db, group, 1), 2);
+  saveSettings(db, 1, { notifyTime: '09:00', timeZone: 'UTC' });
+  saveSettings(db, 2, { notifyTime: '12:00', timeZone: 'UTC' });
+  const id = createReminder(db, -group, { title: 'Пелёнка', intervalDays: 5, dueDate: '2026-01-07' });
+  const now = new Date('2026-01-07T10:00:00Z');
+  assert.deepEqual(dueNotifications(db, now, defaults).map(item => item.recipient_id), [1]);
+  saveSettings(db, 2, { notifyTime: '09:00', timeZone: 'Asia/Tokyo' });
+  assert.deepEqual(dueNotifications(db, new Date('2026-01-07T00:30:00Z'), defaults).map(item => item.recipient_id), [2]);
+  saveSettings(db, 2, { notifyTime: '12:00', timeZone: 'UTC' });
+  db.prepare('INSERT INTO group_notifications VALUES (?, ?, ?, ?)').run(id, 1, 0, '2026-01-07');
+  assert.deepEqual(dueNotifications(db, new Date('2026-01-07T13:00:00Z'), defaults).map(item => item.recipient_id), [2]);
+  completeReminder(db, -group, id, '2026-01-07', '2026-01-07', 0, false, 2);
+  assert.deepEqual(dueNotifications(db, new Date('2026-01-07T13:00:00Z'), defaults), []);
+  assert.equal(db.prepare('SELECT completed_by FROM completions WHERE reminder_id = ?').get(id).completed_by, 2);
+  assert.deepEqual(groupStats(db, group, 1).members.map(member => [member.name, member.completed]), [['Борис', 1], ['Аня', 0]]);
+  db.prepare('INSERT INTO group_notifications VALUES (?, ?, ?, ?)').run(id, 2, 1, '2026-01-07');
+  uncheckReminder(db, -group, id, '2026-01-12', '2026-01-07', 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM group_notifications WHERE reminder_id = ? AND cycle = 1').get(id).count, 0);
+  assert.deepEqual(dueNotifications(db, new Date('2026-01-07T13:00:00Z'), defaults).map(item => item.recipient_id), [2]);
+  assert.equal(groupStats(db, group, 2).total, 0);
+  const routine = createReminder(db, -group, { title: 'Утро', kind: 'routine', steps: ['Вода', 'Зарядка'],
+    intervalDays: 1, dueDate: '2026-01-07' });
+  const steps = db.prepare('SELECT id FROM routine_steps WHERE reminder_id = ? ORDER BY position').all(routine);
+  toggleRoutineStep(db, -group, routine, steps[0].id, true, 0, '2026-01-07', false, null, 1);
+  toggleRoutineStep(db, -group, routine, steps[1].id, true, 1, '2026-01-07', false, null, 2);
+  assert.equal(groupStats(db, group, 1).members.find(member => member.user_id === 2).completed, 1);
+  assert.equal(db.prepare('SELECT due_date FROM reminders WHERE id = ?').get(routine).due_date, addDays('2026-01-07', 1));
+  db.close();
+});
+
+test('shared one-time completion records the actor and undo restores member notification state', () => {
+  const db = openDatabase(':memory:');
+  const defaults = { notifyTime: '09:00', timeZone: 'UTC' };
+  saveProfile(db, { id: 1, first_name: 'Аня' });
+  saveProfile(db, { id: 2, first_name: 'Борис' });
+  const group = createGroup(db, 1, 'Дом');
+  joinGroup(db, createInvite(db, group, 1), 2);
+  const id = createReminder(db, -group, { title: 'Разовое', repeatMode: 'once', dueDate: '2026-01-05' });
+  db.prepare('INSERT INTO group_notifications VALUES (?, ?, ?, ?)').run(id, 1, 0, '2026-01-07');
+  completeReminder(db, -group, id, '2026-01-05', '2026-01-07', 0, false, 2);
+  assert.equal(groupStats(db, group, 1).members.find(member => member.user_id === 2).completed, 1);
+  assert.deepEqual(dueNotifications(db, new Date('2026-01-07T10:00:00Z'), defaults), []);
+  uncheckReminder(db, -group, id, '2026-01-05', '2026-01-10', 1);
+  assert.equal(groupStats(db, group, 1).total, 0);
+  assert.deepEqual(dueNotifications(db, new Date('2026-01-07T10:00:00Z'), defaults).map(item => item.recipient_id), [2]);
+  db.close();
+});

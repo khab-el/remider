@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { dayEntries } from '../public/day-list.js';
+import { calendarEntries, dayEntries } from '../public/day-list.js';
 
 test('day list shows overdue completions on their actual date and early completions on their scheduled date', () => {
   const reminders = [
@@ -46,16 +46,44 @@ test('an early completion does not duplicate its next occurrence on the same fut
     .map(entry => entry.completion?.id ?? null), [null]);
 });
 
-test('future fixed-schedule repeats are forecasts and completion-based repeats are not projected', () => {
+test('future repeats are forecasts including intervals from the current due date', () => {
   const reminders = [
     { id: 1, due_date: '2026-01-05', repeat_mode: 'daily' },
     { id: 2, due_date: '2026-01-05', repeat_mode: 'weekly' },
     { id: 3, due_date: '2026-01-05', repeat_mode: 'weekdays', weekdays: [2, 4] },
-    { id: 4, due_date: '2026-01-05', repeat_mode: 'completion' },
+    { id: 4, due_date: '2026-01-05', repeat_mode: 'completion', interval_days: 5 },
+    { id: 5, due_date: '2026-01-05', repeat_mode: 'once' },
   ];
   const entries = date => dayEntries(reminders, [], '2026-01-05', date).map(entry => [entry.reminder.id, entry.forecast ?? false]);
-  assert.deepEqual(entries('2026-01-05'), [[1, false], [2, false], [3, false], [4, false]]);
+  assert.deepEqual(entries('2026-01-05'), [[1, false], [2, false], [3, false], [4, false], [5, false]]);
   assert.deepEqual(entries('2026-01-06'), [[1, true], [3, true]]);
   assert.deepEqual(entries('2026-01-07'), [[1, true]]);
+  assert.deepEqual(entries('2026-01-10'), [[1, true], [4, true]]);
   assert.deepEqual(entries('2026-01-12'), [[1, true], [2, true]]);
+});
+
+test('completion-based forecasts shift with the current due date after early or late completion', () => {
+  for (const dueDate of ['2026-01-10', '2026-01-12']) {
+    const reminder = { id: 1, due_date: dueDate, repeat_mode: 'completion', interval_days: 5 };
+    const dates = dueDate === '2026-01-10' ? ['2026-01-15', '2026-01-17'] : ['2026-01-17', '2026-01-15'];
+    assert.equal(dayEntries([reminder], [], '2026-01-07', dates[0])[0].forecast, true);
+    assert.deepEqual(dayEntries([reminder], [], '2026-01-07', dates[1]), []);
+    assert.equal(calendarEntries([reminder], [], '2026-01-07', dates[0])[0].forecast, true);
+  }
+});
+
+test('completed one-time reminders appear only as completions and can be found after their due date', () => {
+  const reminder = { id: 1, due_date: '2026-01-05', repeat_mode: 'once', is_checked: 1 };
+  const completion = { id: 2, reminder_id: 1, scheduled_date: '2026-01-05', completed_date: '2026-01-05' };
+  assert.deepEqual(dayEntries([reminder], [completion], '2026-01-10', '2026-01-05').map(entry => entry.completion.id), [2]);
+  assert.deepEqual(dayEntries([reminder], [completion], '2026-01-10', '2026-01-10'), []);
+  assert.deepEqual(calendarEntries([reminder], [completion], '2026-01-10', '2026-01-05').map(entry => entry.completion.id), [2]);
+  assert.deepEqual(calendarEntries([reminder], [completion], '2026-01-10', '2026-01-15'), []);
+});
+
+test('calendar shows early one-time completions on their actual date, not as an upcoming event', () => {
+  const reminder = { id: 1, due_date: '2026-01-10', repeat_mode: 'once', is_checked: 1 };
+  const completion = { id: 2, reminder_id: 1, scheduled_date: '2026-01-10', completed_date: '2026-01-05' };
+  assert.equal(calendarEntries([reminder], [completion], '2026-01-06', '2026-01-05')[0].completion.id, 2);
+  assert.deepEqual(calendarEntries([reminder], [completion], '2026-01-06', '2026-01-10'), []);
 });

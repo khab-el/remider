@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { request as httpRequest } from 'node:http';
 import { createHmac } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { addDays, createReminder, localDate, openDatabase } from '../src/core.js';
+import { createGroup, createInvite, joinGroup, saveProfile } from '../src/groups.js';
 
 function auth(userId) {
   const params = new URLSearchParams({ auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id: userId }) });
@@ -15,6 +16,121 @@ function auth(userId) {
   params.set('hash', createHmac('sha256', secret).update(check).digest('hex'));
   return params.toString();
 }
+
+test('shared group joins through the bot, isolates members, and notifies each participant', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'reminder-groups-test-'));
+  const database = join(dir, 'db.sqlite');
+  const telegramLog = join(dir, 'telegram.log');
+  const updates = join(dir, 'updates.json');
+  await writeFile(updates, '[]');
+  const today = localDate(new Date(), 'UTC');
+  const db = openDatabase(database);
+  saveProfile(db, { id: 201, first_name: 'Аня' });
+  saveProfile(db, { id: 202, first_name: 'Борис' });
+  const group = createGroup(db, 201, 'Семья');
+  joinGroup(db, createInvite(db, group, 201), 202);
+  const id = createReminder(db, -group, { title: 'Корм', intervalDays: 5, dueDate: today });
+  db.close();
+  const child = spawn(process.execPath, ['--import', './test-support/mock-telegram.js', 'src/server.js'], {
+    cwd: new URL('..', import.meta.url),
+    env: { ...process.env, BOT_TOKEN: 'test-token', WEB_APP_URL: 'https://example.com', DATABASE_PATH: database,
+      TELEGRAM_LOG: telegramLog, TELEGRAM_UPDATES: updates, TELEGRAM_BOT_USERNAME: 'example_bot',
+      TIME_ZONE: 'UTC', NOTIFY_TIME: '00:00', PORT: '0' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let errors = '';
+  child.stderr.on('data', chunk => { errors += chunk; });
+  t.after(async () => {
+    if (child.exitCode === null) {
+      child.kill();
+      await new Promise(resolve => child.once('exit', resolve));
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+  const port = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Server did not start: ${errors}`)), 5000);
+    child.stdout.on('data', chunk => {
+      const match = String(chunk).match(/Listening on (\d+)/);
+      if (match) { clearTimeout(timer); resolve(match[1]); }
+    });
+    child.once('error', reject);
+    child.once('exit', code => reject(new Error(`Server exited ${code}: ${errors}`)));
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const request = (path, userId, options = {}, scope = null) => fetch(base + path, {
+    ...options, headers: { 'x-telegram-init-data': auth(userId), 'content-type': 'application/json',
+      ...(scope === null ? {} : { 'x-group-id': String(scope) }) },
+  });
+  async function waitFor(predicate) {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (await predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    throw new Error(`Timed out: ${errors}`);
+  }
+  await waitFor(async () => {
+    try { return (await readFile(telegramLog, 'utf8')).trim().split('\n').length >= 2; }
+    catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  });
+  const sent = (await readFile(telegramLog, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(sent.map(message => message.body.chat_id).sort(), [201, 202]);
+  assert.ok(sent.every(message => message.body.text.includes('Общая группа: Семья')));
+  assert.deepEqual((await (await request('/api/reminders', 201)).json()).reminders, []);
+  assert.equal((await request('/api/reminders', 203, {}, group)).status, 403);
+  assert.equal((await request(`/api/reminders/${id}/complete`, 202, {
+    method: 'POST', body: JSON.stringify({ dueDate: today, version: 0 }),
+  })).status, 400);
+  assert.equal((await request(`/api/reminders/${id}/complete`, 203, {
+    method: 'POST', body: JSON.stringify({ dueDate: today, version: 0 }),
+  }, group)).status, 403);
+  assert.equal((await request(`/api/reminders/${id}/complete`, 202, {
+    method: 'POST', body: JSON.stringify({ dueDate: today, version: 0 }),
+  }, group)).status, 200);
+  const shared = await (await request('/api/reminders', 201, {}, group)).json();
+  assert.equal(shared.reminders[0].is_checked, 1);
+  assert.equal(shared.completions[0].completed_by, 202);
+  assert.equal(shared.stats.total, 1);
+  assert.equal(shared.stats.members.find(member => member.user_id === 202).completed, 1);
+  assert.equal((await request(`/api/reminders/${id}/complete`, 201, {
+    method: 'POST', body: JSON.stringify({ dueDate: today, version: 0 }),
+  }, group)).status, 400);
+  assert.equal((await request(`/api/reminders/${id}`, 203, { method: 'DELETE' }, group)).status, 403);
+  assert.equal((await request(`/api/groups/${group}`, 202, { method: 'DELETE' })).status, 400);
+  const inviteResponse = await request(`/api/groups/${group}/invite`, 202, { method: 'POST' });
+  assert.equal(inviteResponse.status, 201);
+  const inviteUrl = new URL((await inviteResponse.json()).url);
+  assert.equal(inviteUrl.hostname, 't.me');
+  const start = inviteUrl.searchParams.get('start');
+  await writeFile(`${updates}.new`, JSON.stringify([{ update_id: 1, message: {
+    from: { id: 203, first_name: 'Вера' }, chat: { id: 203, type: 'private' }, text: `/start ${start}`,
+  } }]));
+  await rename(`${updates}.new`, updates);
+  await waitFor(async () => (await request('/api/reminders', 203, {}, group)).status === 200);
+  const third = await (await request('/api/reminders', 203, {}, group)).json();
+  assert.equal(third.reminders[0].title, 'Корм');
+  assert.ok(third.stats.members.some(member => member.name === 'Вера'));
+  assert.equal((await request(`/api/groups/${group}/leave`, 203, { method: 'POST' })).status, 200);
+  assert.equal((await request('/api/reminders', 203, {}, group)).status, 403);
+  const created = await request('/api/reminders', 201, {
+    method: 'POST', body: JSON.stringify({ title: 'Один раз', repeatMode: 'once', dueDate: today }),
+  }, group);
+  assert.equal(created.status, 201);
+  const once = (await created.json()).id;
+  assert.equal((await request(`/api/reminders/${once}/complete`, 202, {
+    method: 'POST', body: JSON.stringify({ dueDate: today, version: 0 }),
+  }, group)).status, 200);
+  const completed = await (await request('/api/reminders', 201, {}, group)).json();
+  assert.equal(completed.completions.find(item => item.reminder_id === once).completed_by, 202);
+  assert.equal((await request(`/api/reminders/${once}/complete`, 201, {
+    method: 'POST', body: JSON.stringify({ dueDate: today, version: 1, startNextCycle: true }),
+  }, group)).status, 400);
+  assert.equal((await request(`/api/reminders/${once}/uncheck`, 201, {
+    method: 'POST', body: JSON.stringify({ dueDate: today, version: 1 }),
+  }, group)).status, 200);
+  const restored = await (await request('/api/reminders', 201, {}, group)).json();
+  assert.equal(restored.reminders.find(item => item.id === once).is_checked, 0);
+  assert.ok(!restored.completions.some(item => item.reminder_id === once));
+});
 
 test('HTTP API isolates users, completes reminders once, and sends due notifications', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'reminder-test-'));

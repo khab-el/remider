@@ -3,6 +3,7 @@ import { readFile, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { InputError, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, openDatabase, resetDueRoutines, saveCategory, saveSettings, scheduledNotification, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from './core.js';
+import { createGroup, createInvite, deleteGroup, groupStats, joinGroup, leaveGroup, listGroups, requireMembership, saveProfile } from './groups.js';
 import { RateLimiter } from './rate-limit.js';
 
 const token = process.env.BOT_TOKEN;
@@ -41,6 +42,16 @@ async function telegram(method, body) {
 }
 
 const keyboard = { inline_keyboard: [[{ text: 'Открыть напоминания', web_app: { url: webAppUrl } }]] };
+let botUsername;
+async function getBotUsername() {
+  if (!botUsername) {
+    const bot = await telegram('getMe', {});
+    if (typeof bot.username !== 'string' || !/^[A-Za-z0-9_]{5,32}$/.test(bot.username)) throw new Error('Telegram did not return a valid bot username');
+    botUsername = bot.username;
+  }
+  return botUsername;
+}
+
 async function pollBot() {
   let offset = 0;
   while (true) {
@@ -48,10 +59,24 @@ async function pollBot() {
       const updates = await telegram('getUpdates', { offset, timeout: 30, allowed_updates: ['message'] });
       for (const update of updates) {
         const message = update.message;
-        if (message?.chat?.type === 'private' && /^\/start(?:@\w+)?(?:\s|$)/.test(message.text || '')) {
+        if (message?.chat?.type === 'private' && Number.isSafeInteger(message.from?.id) &&
+            message.from.id > 0 && message.chat.id === message.from.id && /^\/start(?:@\w+)?(?:\s|$)/.test(message.text || '')) {
+          saveProfile(db, message.from);
+          let text = 'Привет! Здесь можно вести повторяющиеся дела. Следующий срок считается от дня выполнения.';
+          const parameter = message.text.trim().split(/\s+/)[1];
+          if (parameter?.startsWith('g_')) {
+            try {
+              const group = joinGroup(db, parameter.slice(2), message.from.id);
+              text = group.joined ? `Вы вступили в группу «${group.name}». Откройте приложение и выберите её.` :
+                `Вы уже состоите в группе «${group.name}».`;
+            } catch (error) {
+              if (!(error instanceof InputError)) throw error;
+              text = error.message;
+            }
+          }
           await telegram('sendMessage', {
             chat_id: message.chat.id,
-            text: 'Привет! Здесь можно вести повторяющиеся дела. Следующий срок считается от дня выполнения.',
+            text,
             reply_markup: keyboard,
           });
         }
@@ -73,16 +98,38 @@ async function sendNotifications() {
     for (const candidate of reminders) {
       try {
         const current = db.prepare(`SELECT r.*, s.notify_time, s.time_zone FROM reminders r
-          LEFT JOIN user_settings s ON s.user_id = r.user_id WHERE r.id = ?`).get(candidate.id);
+          LEFT JOIN user_settings s ON s.user_id = ? WHERE r.id = ?`).get(candidate.recipient_id, candidate.id);
+        if (!current || (current.user_id > 0 && current.user_id !== candidate.recipient_id)) continue;
+        if (current.user_id < 0) {
+          const member = db.prepare('SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?')
+            .get(-current.user_id, candidate.recipient_id);
+          if (!member) continue;
+          current.notified_date = db.prepare(`SELECT notified_date FROM group_notifications
+            WHERE reminder_id = ? AND user_id = ? AND cycle = ?`)
+            .get(current.id, candidate.recipient_id, current.notification_cycle)?.notified_date ?? null;
+        }
         const reminder = current && scheduledNotification(current, new Date(), defaults);
         if (!reminder) continue;
+        const sharedGroup = reminder.user_id < 0
+          ? db.prepare('SELECT name FROM shared_groups WHERE id = ?').get(-reminder.user_id)
+          : null;
         await telegram('sendMessage', {
-          chat_id: reminder.user_id,
-          text: `${reminder.due_date < reminder.today ? 'Просрочено' : 'Сегодня'}: ${reminder.title}${reminder.group_name ? `\nГруппа: ${reminder.group_name}` : ''}`,
+          chat_id: candidate.recipient_id,
+          text: `${reminder.due_date < reminder.today ? 'Просрочено' : 'Сегодня'}: ${reminder.title}${sharedGroup ? `\nОбщая группа: ${sharedGroup.name}` : ''}${reminder.group_name ? `\nКатегория: ${reminder.group_name}` : ''}`,
           reply_markup: keyboard,
         });
-        db.prepare('UPDATE reminders SET notified_date = ? WHERE id = ? AND due_date = ? AND version = ?')
-          .run(reminder.today, reminder.id, reminder.due_date, reminder.version);
+        if (reminder.user_id > 0) {
+          db.prepare('UPDATE reminders SET notified_date = ? WHERE id = ? AND due_date = ? AND version = ?')
+            .run(reminder.today, reminder.id, reminder.due_date, reminder.version);
+        } else {
+          db.prepare(`INSERT INTO group_notifications (reminder_id, user_id, cycle, notified_date)
+            SELECT id, ?, notification_cycle, ? FROM reminders
+            WHERE id = ? AND user_id = ? AND due_date = ? AND version = ?
+              AND EXISTS (SELECT 1 FROM group_members WHERE group_id = -reminders.user_id AND user_id = ?)
+            ON CONFLICT(reminder_id, user_id, cycle) DO UPDATE SET notified_date = excluded.notified_date`)
+            .run(candidate.recipient_id, reminder.today, reminder.id, reminder.user_id, reminder.due_date,
+              reminder.version, candidate.recipient_id);
+        }
       } catch (error) {
         console.error(`Notification ${candidate.id} failed:`, error);
       }
@@ -152,9 +199,11 @@ async function handle(req, res) {
     return respond(res, 403, { error: 'Недопустимый источник запроса' });
   }
   let userId = 1;
+  let user = { id: userId, first_name: 'Демо' };
   if (!demoMode) {
     try {
       userId = verifyTelegramData(req.headers['x-telegram-init-data'] || '', token);
+      user = JSON.parse(new URLSearchParams(req.headers['x-telegram-init-data']).get('user'));
     } catch {
       return respond(res, 401, { error: 'Откройте приложение через Telegram' });
     }
@@ -164,23 +213,74 @@ async function handle(req, res) {
     res.setHeader('retry-after', String(retryAfter));
     return respond(res, 429, { error: 'Слишком много запросов. Попробуйте позже' });
   }
+  saveProfile(db, user);
+  const groupMatch = url.pathname.match(/^\/api\/groups(?:\/(\d+)(?:\/(invite|leave|stats))?)?$/);
+  if (groupMatch) {
+    const groupId = groupMatch[1] ? Number(groupMatch[1]) : null;
+    try {
+      if (req.method === 'POST' && groupId === null) {
+        const id = createGroup(db, userId, (await readJson(req))?.name);
+        return respond(res, 201, { id });
+      }
+      if (req.method === 'POST' && groupId && groupMatch[2] === 'invite') {
+        requireMembership(db, groupId, userId);
+        if (demoMode) throw new InputError('Приглашения доступны только в Telegram');
+        const username = await getBotUsername();
+        const invite = createInvite(db, groupId, userId);
+        return respond(res, 201, { url: `https://t.me/${username}?start=g_${invite}` });
+      }
+      if (req.method === 'POST' && groupId && groupMatch[2] === 'leave') {
+        leaveGroup(db, groupId, userId);
+        return respond(res, 200, { ok: true });
+      }
+      if (req.method === 'DELETE' && groupId && !groupMatch[2]) {
+        deleteGroup(db, groupId, userId);
+        return respond(res, 200, { ok: true });
+      }
+      if (req.method === 'GET' && groupId && groupMatch[2] === 'stats') {
+        return respond(res, 200, groupStats(db, groupId, userId));
+      }
+    } catch (error) {
+      if (!(error instanceof InputError)) throw error;
+      return respond(res, inputErrorStatus(error), { error: error.message });
+    }
+    return respond(res, 404, { error: 'Not found' });
+  }
+  // Positive workspace IDs are personal; negative IDs identify shared groups.
+  let scopeId = userId;
+  const groupHeader = req.headers['x-group-id'];
+  if (groupHeader !== undefined) {
+    try {
+      if (typeof groupHeader !== 'string' || !/^[1-9]\d*$/.test(groupHeader)) throw new InputError('Некорректная группа');
+      const groupId = Number(groupHeader);
+      requireMembership(db, groupId, userId);
+      scopeId = -groupId;
+    } catch (error) {
+      if (!(error instanceof InputError)) throw error;
+      return respond(res, 403, { error: error.message });
+    }
+  }
   const settings = getSettings(db, userId, defaults);
   const today = localDate(new Date(), settings.timeZone);
-  resetDueRoutines(db, userId, today);
+  resetDueRoutines(db, scopeId, today);
   if (req.method === 'GET' && url.pathname === '/api/reminders') {
     const reminders = db.prepare(`SELECT id, title, group_name, interval_days, due_date, is_checked, version,
       kind, repeat_mode, weekdays, reminder_time, missed_policy, last_completion_id
-      FROM reminders WHERE user_id = ? ORDER BY due_date, id`).all(userId);
+      FROM reminders WHERE user_id = ? ORDER BY due_date, id`).all(scopeId);
     const steps = db.prepare(`SELECT s.id, s.reminder_id, s.title, s.is_checked FROM routine_steps s
-      JOIN reminders r ON r.id = s.reminder_id WHERE r.user_id = ? ORDER BY s.position, s.id`).all(userId);
+      JOIN reminders r ON r.id = s.reminder_id WHERE r.user_id = ? ORDER BY s.position, s.id`).all(scopeId);
     for (const reminder of reminders) {
       reminder.weekdays = JSON.parse(reminder.weekdays);
       reminder.steps = steps.filter(step => step.reminder_id === reminder.id);
     }
-    const categories = db.prepare('SELECT id, name, color FROM categories WHERE user_id = ? ORDER BY name').all(userId);
-    const completions = db.prepare(`SELECT c.id, c.reminder_id, c.completed_date, c.scheduled_date, r.title, r.group_name, r.kind FROM completions c
-      JOIN reminders r ON r.id = c.reminder_id WHERE r.user_id = ? ORDER BY c.completed_date DESC`).all(userId);
-    return respond(res, 200, { reminders, completions, categories, today, settings, demo: demoMode });
+    const categories = db.prepare('SELECT id, name, color FROM categories WHERE user_id = ? ORDER BY name').all(scopeId);
+    const completions = db.prepare(`SELECT c.id, c.reminder_id, c.completed_date, c.scheduled_date, c.completed_by,
+      p.display_name AS completed_by_name, r.title, r.group_name, r.kind FROM completions c
+      JOIN reminders r ON r.id = c.reminder_id LEFT JOIN telegram_profiles p ON p.user_id = c.completed_by
+      WHERE r.user_id = ? ORDER BY c.completed_date DESC, c.id DESC`).all(scopeId);
+    const groups = listGroups(db, userId);
+    const stats = scopeId < 0 ? groupStats(db, -scopeId, userId) : null;
+    return respond(res, 200, { reminders, completions, categories, today, settings, groups, stats, userId, demo: demoMode });
   }
   if (req.method === 'PUT' && url.pathname === '/api/settings') {
     try {
@@ -193,7 +293,7 @@ async function handle(req, res) {
   }
   if (req.method === 'POST' && url.pathname === '/api/reminders') {
     try {
-      const id = createReminder(db, userId, await readJson(req));
+      const id = createReminder(db, scopeId, await readJson(req));
       return respond(res, 201, { id });
     } catch (error) {
       if (!(error instanceof InputError)) throw error;
@@ -203,7 +303,7 @@ async function handle(req, res) {
   const categoryMatch = url.pathname.match(/^\/api\/categories(?:\/(\d+))?$/);
   if (categoryMatch && ((req.method === 'POST' && !categoryMatch[1]) || (req.method === 'PUT' && categoryMatch[1]))) {
     try {
-      saveCategory(db, userId, await readJson(req), categoryMatch[1] ? Number(categoryMatch[1]) : null);
+      saveCategory(db, scopeId, await readJson(req), categoryMatch[1] ? Number(categoryMatch[1]) : null);
       return respond(res, 200, { ok: true });
     } catch (error) {
       if (!(error instanceof InputError)) throw error;
@@ -213,7 +313,7 @@ async function handle(req, res) {
   const editMatch = url.pathname.match(/^\/api\/reminders\/(\d+)$/);
   if (req.method === 'PUT' && editMatch) {
     try {
-      editReminder(db, userId, Number(editMatch[1]), await readJson(req));
+      editReminder(db, scopeId, Number(editMatch[1]), await readJson(req));
       return respond(res, 200, { ok: true });
     } catch (error) {
       if (!(error instanceof InputError)) throw error;
@@ -224,8 +324,8 @@ async function handle(req, res) {
   if (req.method === 'POST' && stepMatch) {
     try {
       const body = await readJson(req);
-      toggleRoutineStep(db, userId, Number(stepMatch[1]), Number(stepMatch[2]), body?.checked, body?.version, today,
-        body?.startNextCycle ?? false, body?.dueDate);
+      toggleRoutineStep(db, scopeId, Number(stepMatch[1]), Number(stepMatch[2]), body?.checked, body?.version, today,
+        body?.startNextCycle ?? false, body?.dueDate, userId);
       return respond(res, 200, { ok: true });
     } catch (error) {
       if (!(error instanceof InputError)) throw error;
@@ -239,8 +339,8 @@ async function handle(req, res) {
       if (!validDate(body?.dueDate)) throw new InputError('Некорректная дата');
       if (!Number.isSafeInteger(body.version) || body.version < 0) throw new InputError('Некорректная версия напоминания');
       const dueDate = completeMatch[2] === 'complete'
-        ? completeReminder(db, userId, Number(completeMatch[1]), body.dueDate, today, body.version, body.startNextCycle ?? false)
-        : uncheckReminder(db, userId, Number(completeMatch[1]), body.dueDate, today, body.version);
+        ? completeReminder(db, scopeId, Number(completeMatch[1]), body.dueDate, today, body.version, body.startNextCycle ?? false, userId)
+        : uncheckReminder(db, scopeId, Number(completeMatch[1]), body.dueDate, today, body.version);
       return respond(res, 200, { dueDate });
     } catch (error) {
       if (!(error instanceof InputError)) throw error;
@@ -249,7 +349,7 @@ async function handle(req, res) {
   }
   const deleteMatch = url.pathname.match(/^\/api\/reminders\/(\d+)$/);
   if (req.method === 'DELETE' && deleteMatch) {
-    const result = db.prepare('DELETE FROM reminders WHERE id = ? AND user_id = ?').run(Number(deleteMatch[1]), userId);
+    const result = db.prepare('DELETE FROM reminders WHERE id = ? AND user_id = ?').run(Number(deleteMatch[1]), scopeId);
     if (!result.changes) return respond(res, 404, { error: 'Напоминание не найдено' });
     return respond(res, 200, { ok: true });
   }

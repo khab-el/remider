@@ -20,6 +20,9 @@
     </header>
     <p id="demo-notice" class="demo-notice" hidden>Деморежим: тестовые данные, уведомления не отправляются.</p>
     <p id="error" class="error" role="alert" hidden></p>
+    <label>Дела и календарь
+      <select id="scope-select" aria-label="Выбрать личные дела или группу"><option value="">Личные дела</option></select>
+    </label>
     <dialog id="add-dialog" aria-labelledby="add-title">
       <form id="add-form">
         <div class="dialog-heading">
@@ -28,11 +31,12 @@
         </div>
         <p id="form-error" class="error" role="alert" hidden></p>
         <label>Что нужно сделать<input name="title" maxlength="120" placeholder="Например, поменять пелёнку" required></label>
-        <label>Группа <span class="muted">(необязательно)</span><input name="group" maxlength="60" list="group-options" placeholder="Например, Дом"></label>
+        <label>Категория <span class="muted">(необязательно)</span><input name="group" maxlength="60" list="group-options" placeholder="Например, Дом"></label>
         <datalist id="group-options"></datalist>
         <label>Повторение
           <select name="repeatMode">
             <option value="completion">После выполнения</option>
+            <option value="once">Без повторения</option>
             <option value="daily">Каждый день</option>
             <option value="weekly">Каждую неделю</option>
             <option value="weekdays">По дням недели</option>
@@ -80,7 +84,7 @@
       </div>
       <div id="week-strip" class="week-strip" aria-label="Дни недели"></div>
       <div id="next-card" class="next-card"></div>
-      <div class="section-heading"><h2>Мои дела</h2><span id="reminder-count" class="muted"></span></div>
+      <div class="section-heading"><h2 id="scope-heading">Мои дела</h2><span id="reminder-count" class="muted"></span></div>
       <div id="reminder-list"></div>
     </section>
     <section id="calendar-view" hidden>
@@ -91,7 +95,7 @@
       </div>
       <div id="calendar" class="calendar"></div>
       <div id="day-summary"></div>
-      <p class="hint">Календарь показывает текущие сроки и выполненные дела. Будущие повторы зависят от даты выполнения.</p>
+      <p class="hint">Будущие повторы — прогноз. Для повтора после выполнения предполагается выполнение точно в срок; реальные даты могут измениться.</p>
     </section>
     <section id="history-view" hidden>
       <div class="section-heading"><div><p class="eyebrow">ВАША ИСТОРИЯ</p><h2>Выполнено</h2></div></div>
@@ -113,6 +117,13 @@
       </form>
       <div class="section-heading"><h2>Категории</h2><button id="add-category" class="icon-button" type="button" aria-label="Добавить категорию">+</button></div>
       <div id="category-list"></div>
+      <div class="section-heading"><h2>Общие группы</h2></div>
+      <form id="group-form" class="card">
+        <label>Название новой группы<input name="name" maxlength="60" required placeholder="Например, Семья"></label>
+        <button class="primary full-width" type="submit">Создать группу</button>
+      </form>
+      <div id="shared-group-list"></div>
+      <div id="group-statistics"></div>
     </section>
     <nav class="tabs" aria-label="Разделы">
       <button type="button" class="active" data-tab="list" aria-current="page"><span aria-hidden="true">☰</span>Дела</button>

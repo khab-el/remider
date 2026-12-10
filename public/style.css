@@ -26,10 +26,10 @@ legend { font-size: 13px; color: #b6b5c3; font-weight: 600; }
 .weekday-options { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .weekday-options label { display: flex; align-items: center; gap: 4px; margin: 0; }
 .weekday-options input { width: auto; margin: 0; }
-.form-row label { width: 50%; }
+.form-row label { width: 50%; min-width: 0; }
 .muted, .hint, .item-detail, .empty { color: #9a9baa; }
 .hint { font-size: 13px; line-height: 1.5; margin: 8px 0 20px; }
-dialog { width: min(100% - 32px, 540px); max-height: 90dvh; padding: 24px; color: inherit; box-shadow: 0 20px 60px #000b; }
+dialog { width: min(100% - 32px, 540px); max-height: 90dvh; overflow-y: auto; overscroll-behavior: contain; padding: 24px; color: inherit; box-shadow: 0 20px 60px #000b; }
 dialog::backdrop { background: #05050ac9; }
 .dialog-heading { margin-bottom: 25px; }
 .dialog-heading h2 { margin-top: 6px; font-size: 25px; }
@@ -85,9 +85,14 @@ dialog::backdrop { background: #05050ac9; }
 .error { background: #46252d; color: #ffb8c2; padding: 12px; border-radius: 10px; overflow-wrap: anywhere; }
 .demo-notice { background: #29233d; color: #d3c8ff; padding: 12px; border-radius: 10px; font-size: 13px; }
 .settings-message { color: #c3b9ff; font-size: 13px; }
+.shared-group { margin: 10px 0; }
+.group-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 [hidden] { display: none !important; }
 @media (max-width: 500px) {
   main { padding: 30px 16px 115px; }
   .tabs button { font-size: 10px; }
-  dialog { width: 100%; max-width: none; max-height: 90dvh; margin: auto 0 0; border-radius: 24px 24px 0 0; }
+  input, select, textarea { font-size: 16px; }
+  .form-row { display: block; }
+  .form-row label { width: 100%; }
+  dialog { position: fixed; inset: auto 0 var(--viewport-bottom, 0px); width: 100%; max-width: none; max-height: calc(var(--viewport-height, 100dvh) - 12px); margin: 0; border-radius: 24px 24px 0 0; }
 }

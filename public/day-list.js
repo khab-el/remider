@@ -5,6 +5,10 @@ function isFutureRepeat(reminder, date) {
   if (reminder.repeat_mode === 'weekly') {
     return day.getUTCDay() === new Date(`${reminder.due_date}T00:00:00Z`).getUTCDay();
   }
+  if (reminder.repeat_mode === 'completion' && Number.isInteger(reminder.interval_days) && reminder.interval_days > 0) {
+    const elapsed = day.valueOf() - new Date(`${reminder.due_date}T00:00:00Z`).valueOf();
+    return elapsed % (reminder.interval_days * 86400000) === 0;
+  }
   return reminder.repeat_mode === 'weekdays' && reminder.weekdays.includes(day.getUTCDay());
 }
 
@@ -16,6 +20,7 @@ export function dayEntries(reminders, completions, today, selectedDate) {
   const entries = [];
   const byId = new Map(reminders.map(reminder => [reminder.id, reminder]));
   for (const reminder of reminders) {
+    if (reminder.repeat_mode === 'once' && reminder.is_checked) continue;
     const alreadyShown = completions.some(completion => completion.reminder_id === reminder.id &&
       completionDisplayDate(completion) === reminder.due_date && reminder.due_date === selectedDate &&
       (selectedDate > today || completion.completed_date === today));
@@ -29,11 +34,21 @@ export function dayEntries(reminders, completions, today, selectedDate) {
   for (const completion of completions) {
     const displayDate = completionDisplayDate(completion);
     const reminder = byId.get(completion.reminder_id);
-    if (reminder && reminder.due_date === selectedDate && displayDate === selectedDate &&
+    if (reminder && reminder.repeat_mode !== 'once' && reminder.due_date === selectedDate && displayDate === selectedDate &&
         selectedDate <= today && completion.completed_date < today) continue;
     if (displayDate === selectedDate) {
       if (reminder) entries.push({ reminder, completion });
     }
+  }
+  return entries;
+}
+
+export function calendarEntries(reminders, completions, today, date) {
+  const entries = dayEntries(reminders, completions, today, date).filter(entry => !entry.completion);
+  const byId = new Map(reminders.map(reminder => [reminder.id, reminder]));
+  for (const completion of completions) {
+    const reminder = byId.get(completion.reminder_id);
+    if (reminder && completion.completed_date === date) entries.push({ reminder, completion });
   }
   return entries;
 }
