@@ -87,6 +87,12 @@ dialog::backdrop { background: #05050ac9; }
 .settings-message { color: #c3b9ff; font-size: 13px; }
 .shared-group { margin: 10px 0; }
 .group-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.wish-card { padding: 16px; margin-bottom: 12px; }
+.wish-main { display: flex; gap: 14px; align-items: center; }
+.wish-image { width: 76px; height: 76px; flex: 0 0 76px; border-radius: 14px; object-fit: cover; background: #111219; }
+.wish-title { color: #f3f2f9; font-weight: 650; text-decoration: none; overflow-wrap: anywhere; }
+.wish-card.bought .wish-title { text-decoration: line-through; color: #9a9baa; }
+.wish-card.bought .wish-image { opacity: .45; }
 [hidden] { display: none !important; }
 @media (max-width: 500px) {
   main { padding: 30px 16px 115px; }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { get } from 'node:http';
+import { createServer, get } from 'node:http';
 import { access, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -109,6 +109,27 @@ test('demo works without Telegram, isolates data, and rejects non-local origins'
   })).status, 200);
   data = await (await fetch(`${base}/api/reminders`)).json();
   assert.equal(data.reminders.find(reminder => reminder.id === created.id).title, 'Новое название');
+  let previewRequests = 0;
+  const shop = createServer((req, res) => { previewRequests++; res.end('<title>internal</title>'); });
+  await new Promise(resolve => shop.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => shop.close(resolve)));
+  assert.equal((await fetch(`${base}/api/wishes`, { method: 'POST', headers, body: JSON.stringify({ url: 'javascript:alert(1)' }) })).status, 400);
+  const wishResponse = await fetch(`${base}/api/wishes`, { method: 'POST', headers, body: JSON.stringify({
+    url: `http://127.0.0.1:${shop.address().port}/ps5`, title: 'PS5',
+  }) });
+  assert.equal(wishResponse.status, 201);
+  const wishId = (await wishResponse.json()).id;
+  assert.equal(previewRequests, 0);
+  data = await (await fetch(`${base}/api/reminders`)).json();
+  assert.deepEqual(data.wishes.map(({ title, has_image, is_bought }) => ({ title, has_image, is_bought })),
+    [{ title: 'PS5', has_image: 0, is_bought: 0 }]);
+  assert.equal((await fetch(`${base}/api/wishes/${wishId}/image`)).status, 404);
+  assert.equal((await fetch(`${base}/api/wishes/${wishId}/bought`, { method: 'PUT', headers, body: JSON.stringify({ bought: 'yes' }) })).status, 400);
+  assert.equal((await fetch(`${base}/api/wishes/${wishId}/bought`, { method: 'PUT', headers, body: JSON.stringify({ bought: true }) })).status, 200);
+  data = await (await fetch(`${base}/api/reminders`)).json();
+  assert.equal(data.wishes[0].is_bought, 1);
+  assert.equal((await fetch(`${base}/api/wishes/${wishId}`, { method: 'DELETE', headers })).status, 200);
+  assert.equal((await fetch(`${base}/api/wishes/${wishId}`, { method: 'DELETE', headers })).status, 404);
   await access(join(dir, 'data/demo.sqlite'));
   await assert.rejects(access(realDatabase), { code: 'ENOENT' });
 });

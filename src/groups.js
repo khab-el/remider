@@ -94,6 +94,7 @@ export function deleteGroup(db, groupId, userId) {
   try {
     db.prepare('DELETE FROM reminders WHERE user_id = ?').run(-groupId);
     db.prepare('DELETE FROM categories WHERE user_id = ?').run(-groupId);
+    db.prepare('DELETE FROM wishes WHERE user_id = ?').run(-groupId);
     db.prepare('DELETE FROM shared_groups WHERE id = ?').run(groupId);
     db.exec('COMMIT');
   } catch (error) {

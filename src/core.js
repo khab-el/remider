@@ -123,6 +123,17 @@ export function openDatabase(path) {
       notified_date TEXT NOT NULL,
       PRIMARY KEY (reminder_id, user_id, cycle)
     );
+    CREATE TABLE IF NOT EXISTS wishes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      url TEXT NOT NULL,
+      title TEXT NOT NULL,
+      site_name TEXT NOT NULL DEFAULT '',
+      image BLOB,
+      image_type TEXT,
+      is_bought INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS wishes_user_bought ON wishes(user_id, is_bought, id);
   `);
   const columns = new Set(db.prepare('PRAGMA table_info(reminders)').all().map(column => column.name));
   for (const [name, definition] of [

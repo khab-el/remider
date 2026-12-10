@@ -12,6 +12,8 @@ const categoryDialog = $('#category-dialog');
 const categoryForm = $('#category-form');
 const groupForm = $('#group-form');
 const scopeSelect = $('#scope-select');
+const wishForm = $('#wish-form');
+const wishImages = new Map();
 function updateVisibleViewport() {
   const viewport = window.visualViewport;
   if (!viewport) return;
@@ -21,7 +23,7 @@ function updateVisibleViewport() {
 window.visualViewport?.addEventListener('resize', updateVisibleViewport);
 window.visualViewport?.addEventListener('scroll', updateVisibleViewport);
 updateVisibleViewport();
-let state = { reminders: [], completions: [], today: '' };
+let state = { reminders: [], completions: [], wishes: [], today: '' };
 let selectedGroup = '';
 let selectedDate = '';
 let month = '';
@@ -35,11 +37,14 @@ function showError(message) {
   element.hidden = !message;
 }
 
+function requestHeaders() {
+  return { 'x-telegram-init-data': tg?.initData || '', ...(selectedGroup ? { 'x-group-id': selectedGroup } : {}) };
+}
+
 async function api(path, options = {}) {
   const response = await fetch(path, {
     ...options,
-    headers: { 'content-type': 'application/json', 'x-telegram-init-data': tg?.initData || '',
-      ...(selectedGroup ? { 'x-group-id': selectedGroup } : {}) },
+    headers: { 'content-type': 'application/json', ...requestHeaders() },
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || 'Ошибка запроса');
@@ -514,7 +519,99 @@ function renderGroups() {
   }
 }
 
-function render() { renderOverview(); renderList(); renderCalendar(); renderHistory(); renderRoutines(); renderCategories(); renderGroups(); }
+function loadWishImage(wish, image) {
+  if (!wishImages.has(wish.id)) {
+    wishImages.set(wish.id, fetch(`/api/wishes/${wish.id}/image`, { headers: requestHeaders() }).then(async response => {
+      if (!response.ok) throw new Error('Картинка недоступна');
+      return URL.createObjectURL(await response.blob());
+    }));
+  }
+  wishImages.get(wish.id).then(url => { image.src = url; }, () => {
+    wishImages.delete(wish.id);
+    image.remove();
+  });
+}
+
+function wishCard(wish) {
+  const card = document.createElement('article');
+  card.className = `card wish-card${wish.is_bought ? ' bought' : ''}`;
+  const main = document.createElement('div');
+  main.className = 'wish-main';
+  if (wish.has_image) {
+    const image = document.createElement('img');
+    image.className = 'wish-image';
+    image.alt = '';
+    main.append(image);
+    loadWishImage(wish, image);
+  }
+  const details = document.createElement('div');
+  details.className = 'item-main';
+  const link = text('a', wish.title, 'wish-title');
+  link.href = wish.url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.addEventListener('click', event => {
+    if (!tg?.openLink) return;
+    event.preventDefault();
+    tg.openLink(wish.url);
+  });
+  details.append(link, text('div', wish.site_name || new URL(wish.url).hostname, 'item-detail'));
+  main.append(details);
+  const line = document.createElement('div');
+  line.className = 'routine-step task-status';
+  const bought = Boolean(wish.is_bought);
+  const check = text('button', bought ? '✓' : '', 'check');
+  check.type = 'button';
+  check.setAttribute('role', 'checkbox');
+  check.setAttribute('aria-checked', String(bought));
+  check.setAttribute('aria-label', `${bought ? 'Снять отметку покупки' : 'Отметить купленным'}: ${wish.title}`);
+  check.addEventListener('click', async () => {
+    check.disabled = true;
+    try {
+      await api(`/api/wishes/${wish.id}/bought`, { method: 'PUT', body: JSON.stringify({ bought: !bought }) });
+      showError('');
+      await reload();
+    } catch (error) {
+      showError(error.message);
+      check.disabled = false;
+    }
+  });
+  const remove = text('button', 'Удалить', 'delete-text');
+  remove.type = 'button';
+  remove.setAttribute('aria-label', `Удалить хотелку: ${wish.title}`);
+  remove.addEventListener('click', async () => {
+    if (!window.confirm('Удалить хотелку?')) return;
+    remove.disabled = true;
+    try {
+      await api(`/api/wishes/${wish.id}`, { method: 'DELETE' });
+      showError('');
+      await reload();
+    } catch (error) {
+      showError(error.message);
+      remove.disabled = false;
+    }
+  });
+  line.append(check, text('span', bought ? 'Куплено' : 'Отметить купленным', 'item-main'), remove);
+  card.append(main, line);
+  return card;
+}
+
+function renderWishes() {
+  const wishes = state.wishes || [];
+  for (const [id, url] of wishImages) {
+    if (!wishes.some(wish => wish.id === id && wish.has_image)) {
+      url.then(URL.revokeObjectURL, () => {});
+      wishImages.delete(id);
+    }
+  }
+  const left = wishes.filter(wish => !wish.is_bought).length;
+  $('#wish-count').textContent = wishes.length ? `${left} из ${wishes.length} не куплено` : '';
+  const root = $('#wish-list');
+  root.replaceChildren(...wishes.map(wishCard));
+  if (!wishes.length) root.append(text('p', 'Добавьте ссылку на то, что хотите', 'empty'));
+}
+
+function render() { renderOverview(); renderList(); renderCalendar(); renderHistory(); renderRoutines(); renderWishes(); renderCategories(); renderGroups(); }
 
 async function switchGroup(groupId) {
   const previous = selectedGroup;
@@ -630,8 +727,30 @@ function selectTab(name) {
     if (active) tab.setAttribute('aria-current', 'page');
     else tab.removeAttribute('aria-current');
   });
-  for (const view of ['list', 'calendar', 'history', 'routines', 'settings']) $(`#${view}-view`).hidden = name !== view;
+  for (const view of ['list', 'calendar', 'history', 'routines', 'wishes', 'settings']) $(`#${view}-view`).hidden = name !== view;
 }
+wishForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = wishForm.querySelector('button[type=submit]');
+  const error = $('#wish-error');
+  button.disabled = true;
+  button.textContent = 'Загружаю превью…';
+  error.hidden = true;
+  try {
+    await api('/api/wishes', { method: 'POST', body: JSON.stringify({
+      url: wishForm.elements.url.value, title: wishForm.elements.title.value,
+    }) });
+    wishForm.reset();
+    showError('');
+    await reload();
+  } catch (failure) {
+    error.textContent = failure.message;
+    error.hidden = false;
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Добавить';
+  }
+});
 document.querySelectorAll('[data-tab]').forEach(button => button.addEventListener('click', () => selectTab(button.dataset.tab)));
 $('#add-category').addEventListener('click', () => openCategory());
 $('#category-close').addEventListener('click', () => categoryDialog.close());

@@ -20,8 +20,8 @@
     </header>
     <p id="demo-notice" class="demo-notice" hidden>Деморежим: тестовые данные, уведомления не отправляются.</p>
     <p id="error" class="error" role="alert" hidden></p>
-    <label>Дела и календарь
-      <select id="scope-select" aria-label="Выбрать личные дела или группу"><option value="">Личные дела</option></select>
+    <label>Пространство
+      <select id="scope-select" aria-label="Выбрать личное пространство или группу"><option value="">Личные дела</option></select>
     </label>
     <dialog id="add-dialog" aria-labelledby="add-title">
       <form id="add-form">
@@ -106,6 +106,17 @@
       <div class="section-heading"><div><p class="eyebrow">ШАГ ЗА ШАГОМ</p><h2>Рутины</h2></div></div>
       <div id="routine-list"></div>
     </section>
+    <section id="wishes-view" hidden>
+      <div class="section-heading"><div><p class="eyebrow">ХОЧУ</p><h2>Хотелки</h2></div><span id="wish-count" class="muted"></span></div>
+      <form id="wish-form" class="card">
+        <p id="wish-error" class="error" role="alert" hidden></p>
+        <label>Ссылка<input name="url" type="text" inputmode="url" autocomplete="off" maxlength="2048" placeholder="https://..." required></label>
+        <label>Название <span class="muted">(необязательно)</span><input name="title" maxlength="200" placeholder="Например, PS5"></label>
+        <p class="hint">Превью загружается с сайта по ссылке. Если сайт его не отдаёт, останутся название и адрес.</p>
+        <button class="primary full-width" type="submit">Добавить</button>
+      </form>
+      <div id="wish-list"></div>
+    </section>
     <section id="settings-view" hidden>
       <div class="section-heading"><div><p class="eyebrow">ПОД ВАШ РИТМ</p><h2>Уведомления</h2></div></div>
       <form id="settings-form" class="card">
@@ -138,6 +149,7 @@
       <button type="button" data-tab="calendar"><span aria-hidden="true">▦</span>Календарь</button>
       <button type="button" data-tab="history"><span aria-hidden="true">✓</span>История</button>
       <button type="button" data-tab="routines"><span aria-hidden="true">↻</span>Рутины</button>
+      <button type="button" data-tab="wishes"><span aria-hidden="true">♡</span>Хотелки</button>
       <button type="button" data-tab="settings"><span aria-hidden="true">⚙</span>Настройки</button>
     </nav>
   </main>

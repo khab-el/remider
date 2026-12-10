@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { InputError, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, openDatabase, resetDueRoutines, routineStatistics, saveCategory, saveSettings, scheduledNotification, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from './core.js';
 import { createGroup, createInvite, deleteGroup, groupStats, joinGroup, leaveGroup, listGroups, requireMembership, saveProfile } from './groups.js';
 import { RateLimiter } from './rate-limit.js';
+import { deleteWish, fetchPreview, insertWish, listWishes, setWishBought, validateWish, wishImage } from './wishes.js';
 
 const token = process.env.BOT_TOKEN;
 const webAppUrl = process.env.WEB_APP_URL;
@@ -29,6 +30,7 @@ const db = openDatabase(databasePath);
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 const publicOrigin = demoMode ? null : new URL(webAppUrl).origin;
 const userRateLimit = new RateLimiter(120, 60000, 10000);
+const previewRateLimit = new RateLimiter(20, 60000, 10000);
 const maxBodyBytes = 16384;
 
 class PayloadTooLargeError extends InputError {}
@@ -337,7 +339,50 @@ async function handle(req, res) {
       ORDER BY c.completed_date DESC, c.id DESC`).all(scopeId, `${year}-01-01`, `${year + 1}-01-01`);
     const groups = listGroups(db, userId);
     const stats = scopeId < 0 ? groupStats(db, -scopeId, userId) : null;
-    return respond(res, 200, { reminders, completions, categories, today, settings, groups, stats, userId, demo: demoMode, voiceAvailable: Boolean(ttsUrl) });
+    return respond(res, 200, { reminders, completions, categories, wishes: listWishes(db, scopeId), today, settings, groups, stats, userId, demo: demoMode, voiceAvailable: Boolean(ttsUrl) });
+  }
+  if (req.method === 'POST' && url.pathname === '/api/wishes') {
+    try {
+      const wish = validateWish(db, scopeId, await readJson(req));
+      const retry = previewRateLimit.retryAfter(userId);
+      if (retry) {
+        res.setHeader('retry-after', String(retry));
+        return respond(res, 429, { error: 'Слишком много ссылок подряд. Попробуйте через минуту' });
+      }
+      let preview = {};
+      try {
+        preview = await fetchPreview(wish.url);
+      } catch (error) {
+        console.error('Wish preview failed:', error.code || error.message);
+      }
+      return respond(res, 201, { id: insertWish(db, scopeId, wish, preview) });
+    } catch (error) {
+      if (!(error instanceof InputError)) throw error;
+      return respond(res, inputErrorStatus(error), { error: error.message });
+    }
+  }
+  const wishMatch = url.pathname.match(/^\/api\/wishes\/(\d+)(?:\/(bought|image))?$/);
+  if (wishMatch) {
+    const wishId = Number(wishMatch[1]);
+    if (req.method === 'GET' && wishMatch[2] === 'image') {
+      const image = wishImage(db, scopeId, wishId);
+      if (!image) return respond(res, 404, { error: 'Картинка не найдена' });
+      res.writeHead(200, { 'content-type': image.image_type, 'content-length': image.image.length, 'cache-control': 'private, max-age=86400' });
+      return res.end(image.image);
+    }
+    try {
+      if (req.method === 'PUT' && wishMatch[2] === 'bought') {
+        if (!setWishBought(db, scopeId, wishId, (await readJson(req))?.bought)) return respond(res, 404, { error: 'Хотелка не найдена' });
+        return respond(res, 200, { ok: true });
+      }
+    } catch (error) {
+      if (!(error instanceof InputError)) throw error;
+      return respond(res, inputErrorStatus(error), { error: error.message });
+    }
+    if (req.method === 'DELETE' && !wishMatch[2]) {
+      if (!deleteWish(db, scopeId, wishId)) return respond(res, 404, { error: 'Хотелка не найдена' });
+      return respond(res, 200, { ok: true });
+    }
   }
   if (req.method === 'PUT' && url.pathname === '/api/settings') {
     try {
@@ -417,7 +462,7 @@ const server = createServer({ maxHeaderSize: 8192 }, (req, res) => {
   res.setHeader('x-content-type-options', 'nosniff');
   res.setHeader('referrer-policy', 'no-referrer');
   res.setHeader('permissions-policy', 'camera=(), microphone=(), geolocation=()');
-  res.setHeader('content-security-policy', "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org");
+  res.setHeader('content-security-policy', "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org");
   handle(req, res).catch(error => {
     console.error('Request failed:', error);
     if (!res.headersSent) respond(res, 500, { error: 'Ошибка сервера' });
