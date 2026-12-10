@@ -1,0 +1,32 @@
+services:
+  reminder:
+    environment:
+      TTS_URL: http://tts:8080/synthesize
+      NO_PROXY: tts
+    networks:
+      - default
+      - voice
+    depends_on:
+      - tts
+
+  tts:
+    build:
+      context: ./tts
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - tts-cache:/cache
+    networks:
+      - voice
+
+networks:
+  voice:
+    internal: true
+
+volumes:
+  tts-cache:

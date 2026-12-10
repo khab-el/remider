@@ -53,9 +53,12 @@ async function reload() {
   if (sequence !== reloadSequence || group !== selectedGroup) return;
   state = nextState;
   $('#demo-notice').hidden = !state.demo;
+  settingsForm.querySelector('option[value="voice"]').disabled = !state.voiceAvailable;
+  $('#voice-unavailable').hidden = state.voiceAvailable;
   if (!settingsInitialized) {
     settingsForm.elements.notifyTime.value = state.settings.notifyTime;
     settingsForm.elements.timeZone.value = state.settings.timeZone;
+    settingsForm.elements.notifyFormat.value = state.settings.notifyFormat;
     settingsInitialized = true;
   }
   if (!selectedDate) selectedDate = state.today;
@@ -666,9 +669,11 @@ settingsForm.addEventListener('submit', async event => {
     const settings = await api('/api/settings', { method: 'PUT', body: JSON.stringify({
       notifyTime: settingsForm.elements.notifyTime.value,
       timeZone: settingsForm.elements.timeZone.value,
+      notifyFormat: settingsForm.elements.notifyFormat.value,
     }) });
     settingsForm.elements.notifyTime.value = settings.notifyTime;
     settingsForm.elements.timeZone.value = settings.timeZone;
+    settingsForm.elements.notifyFormat.value = settings.notifyFormat;
     selectedDate = '';
     month = '';
     await reload();

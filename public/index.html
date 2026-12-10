@@ -112,6 +112,13 @@
         <label>Время напоминания<input name="notifyTime" type="time" required></label>
         <label>Часовой пояс<input name="timeZone" type="text" list="time-zones" placeholder="Europe/Moscow" autocomplete="off" required></label>
         <datalist id="time-zones"></datalist>
+        <label>Формат напоминания
+          <select name="notifyFormat">
+            <option value="text">Текст</option>
+            <option value="voice">Голосовое сообщение</option>
+          </select>
+        </label>
+        <p id="voice-unavailable" class="hint" hidden>Озвучка не подключена: бот отправляет текстовые напоминания.</p>
         <p class="hint">В это время бот напомнит о делах в день срока и каждый день после него. Дата выполнения также определяется в этом часовом поясе.</p>
         <p id="settings-message" class="settings-message" role="status" hidden></p>
         <button class="primary full-width" type="submit">Сохранить настройки</button>

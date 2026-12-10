@@ -77,7 +77,8 @@ export function openDatabase(path) {
     CREATE TABLE IF NOT EXISTS user_settings (
       user_id INTEGER PRIMARY KEY,
       notify_time TEXT NOT NULL,
-      time_zone TEXT NOT NULL
+      time_zone TEXT NOT NULL,
+      notify_format TEXT NOT NULL DEFAULT 'text' CHECK (notify_format IN ('text', 'voice'))
     );
     CREATE TABLE IF NOT EXISTS categories (
       id INTEGER PRIMARY KEY,
@@ -152,6 +153,9 @@ export function openDatabase(path) {
   if (!db.prepare('PRAGMA table_info(group_invites)').all().some(column => column.name === 'used_by')) {
     db.exec('ALTER TABLE group_invites ADD COLUMN used_by INTEGER');
   }
+  if (!db.prepare('PRAGMA table_info(user_settings)').all().some(column => column.name === 'notify_format')) {
+    db.exec("ALTER TABLE user_settings ADD COLUMN notify_format TEXT NOT NULL DEFAULT 'text' CHECK (notify_format IN ('text', 'voice'))");
+  }
   db.exec(`
     CREATE INDEX IF NOT EXISTS reminders_user_due ON reminders(user_id, due_date);
     CREATE INDEX IF NOT EXISTS reminders_routine_due ON reminders(user_id, kind, is_checked, due_date);
@@ -167,8 +171,9 @@ export function openDatabase(path) {
 }
 
 export function getSettings(db, userId, defaults) {
-  const row = db.prepare('SELECT notify_time, time_zone FROM user_settings WHERE user_id = ?').get(userId);
-  return row ? { notifyTime: row.notify_time, timeZone: row.time_zone } : { ...defaults };
+  const row = db.prepare('SELECT notify_time, time_zone, notify_format FROM user_settings WHERE user_id = ?').get(userId);
+  return row ? { notifyTime: row.notify_time, timeZone: row.time_zone, notifyFormat: row.notify_format }
+    : { ...defaults, notifyFormat: 'text' };
 }
 
 export function routineStatistics(db, userId, today) {
@@ -191,6 +196,9 @@ export function saveSettings(db, userId, input) {
       typeof input.timeZone !== 'string' || !input.timeZone.trim() || input.timeZone.length > 100) {
     throw new InputError('Укажите время и часовой пояс');
   }
+  if (input.notifyFormat !== undefined && !['text', 'voice'].includes(input.notifyFormat)) {
+    throw new InputError('Выберите текстовый или голосовой формат');
+  }
   const timeZone = input.timeZone.trim();
   try {
     new Intl.DateTimeFormat('en', { timeZone });
@@ -198,9 +206,11 @@ export function saveSettings(db, userId, input) {
     if (error instanceof RangeError) throw new InputError('Неизвестный часовой пояс');
     throw error;
   }
-  db.prepare(`INSERT INTO user_settings (user_id, notify_time, time_zone) VALUES (?, ?, ?)
-    ON CONFLICT(user_id) DO UPDATE SET notify_time = excluded.notify_time, time_zone = excluded.time_zone`)
-    .run(userId, input.notifyTime, timeZone);
+  const notifyFormat = input.notifyFormat ?? null;
+  db.prepare(`INSERT INTO user_settings (user_id, notify_time, time_zone, notify_format) VALUES (?, ?, ?, COALESCE(?, 'text'))
+    ON CONFLICT(user_id) DO UPDATE SET notify_time = excluded.notify_time, time_zone = excluded.time_zone,
+      notify_format = COALESCE(?, user_settings.notify_format)`)
+    .run(userId, input.notifyTime, timeZone, notifyFormat, notifyFormat);
 }
 
 export function scheduledNotification(reminder, now, defaults, times = new Map()) {

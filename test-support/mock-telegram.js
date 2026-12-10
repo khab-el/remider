@@ -18,6 +18,19 @@ globalThis.fetch = async (url, options) => {
   if (String(url).endsWith('/getMe') && process.env.TELEGRAM_BOT_USERNAME) {
     return new Response(JSON.stringify({ ok: true, result: { username: process.env.TELEGRAM_BOT_USERNAME } }), { status: 200 });
   }
-  appendFileSync(process.env.TELEGRAM_LOG, `${JSON.stringify({ url, body: JSON.parse(options.body) })}\n`);
+  let body;
+  if (String(url).endsWith('/sendVoice')) {
+    const request = new Request(url, options);
+    const form = await request.formData();
+    const voice = form.get('voice');
+    body = {
+      ...Object.fromEntries(form),
+      reply_markup: JSON.parse(form.get('reply_markup')),
+      voice: { name: voice.name, type: voice.type, contents: await voice.text() },
+    };
+  } else {
+    body = JSON.parse(options.body);
+  }
+  appendFileSync(process.env.TELEGRAM_LOG, `${JSON.stringify({ url, body })}\n`);
   return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
 };

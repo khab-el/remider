@@ -124,9 +124,11 @@ test('existing databases migrate without deleting reminder history', async () =>
       completed_date TEXT NOT NULL);
       CREATE TABLE routine_steps (id INTEGER PRIMARY KEY, reminder_id INTEGER NOT NULL REFERENCES reminders(id) ON DELETE CASCADE,
       title TEXT NOT NULL, is_checked INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE user_settings (user_id INTEGER PRIMARY KEY, notify_time TEXT NOT NULL, time_zone TEXT NOT NULL);
       INSERT INTO reminders VALUES (1, 1, 'Дело', 'Дом', 5, '2026-01-12', NULL);
       INSERT INTO completions VALUES (1, 1, '2026-01-07');
-      INSERT INTO routine_steps VALUES (1, 1, 'Шаг', 1);`);
+      INSERT INTO routine_steps VALUES (1, 1, 'Шаг', 1);
+      INSERT INTO user_settings VALUES (1, '08:30', 'Asia/Tokyo');`);
     old.close();
     const db = openDatabase(path);
     assert.equal(db.prepare('SELECT is_checked FROM reminders').get().is_checked, 0);
@@ -134,6 +136,7 @@ test('existing databases migrate without deleting reminder history', async () =>
       { completed_date: '2026-01-07', scheduled_date: null });
     assert.equal(db.prepare('SELECT name FROM categories WHERE user_id = 1').get().name, 'Дом');
     assert.equal(db.prepare('SELECT position FROM routine_steps').get().position, 0);
+    assert.deepEqual(getSettings(db, 1, {}), { notifyTime: '08:30', timeZone: 'Asia/Tokyo', notifyFormat: 'text' });
     assert.match(db.prepare('EXPLAIN QUERY PLAN SELECT * FROM completions WHERE reminder_id = ? AND completed_by = ?')
       .all(1, 1).map(row => row.detail).join(' '), /SEARCH completions USING INDEX completions_reminder_actor/);
     db.close();
@@ -211,19 +214,23 @@ test('notification schedules use each user’s time zone, including a daylight-s
   assert.deepEqual(due.map(reminder => reminder.user_id), [1, 2]);
   db.prepare('UPDATE reminders SET notified_date = ? WHERE user_id = ?').run('2026-03-08', 1);
   assert.deepEqual(dueNotifications(db, new Date('2026-03-08T08:00:00Z'), defaults).map(r => r.user_id), [2]);
-  assert.deepEqual(getSettings(db, 3, defaults), defaults);
+  assert.deepEqual(getSettings(db, 3, defaults), { ...defaults, notifyFormat: 'text' });
   db.close();
 });
 
-test('settings validate time and time zone without changing other users', () => {
+test('settings validate time, time zone and format without changing other users', () => {
   const db = openDatabase(':memory:');
   const defaults = { notifyTime: '09:00', timeZone: 'Europe/Moscow' };
-  saveSettings(db, 1, { notifyTime: '19:30', timeZone: 'Asia/Tokyo' });
-  for (const input of [{ notifyTime: '24:00', timeZone: 'UTC' }, { notifyTime: '09:00', timeZone: 'not/a-zone' }]) {
+  saveSettings(db, 1, { notifyTime: '19:30', timeZone: 'Asia/Tokyo', notifyFormat: 'voice' });
+  saveSettings(db, 1, { notifyTime: '19:40', timeZone: 'Asia/Tokyo' });
+  for (const input of [{ notifyTime: '24:00', timeZone: 'UTC' }, { notifyTime: '09:00', timeZone: 'not/a-zone' },
+    { notifyTime: '09:00', timeZone: 'UTC', notifyFormat: 'mp3' }]) {
     assert.throws(() => saveSettings(db, 1, input));
   }
-  assert.deepEqual(getSettings(db, 1, defaults), { notifyTime: '19:30', timeZone: 'Asia/Tokyo' });
-  assert.deepEqual(getSettings(db, 2, defaults), defaults);
+  assert.deepEqual(getSettings(db, 1, defaults), { notifyTime: '19:40', timeZone: 'Asia/Tokyo', notifyFormat: 'voice' });
+  assert.deepEqual(getSettings(db, 2, defaults), { ...defaults, notifyFormat: 'text' });
+  saveSettings(db, 1, { ...defaults, notifyFormat: 'text' });
+  assert.deepEqual(getSettings(db, 1, defaults), { ...defaults, notifyFormat: 'text' });
   db.close();
 });
 

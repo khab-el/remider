@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { createHmac } from 'node:crypto';
 import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { addDays, createReminder, localDate, openDatabase } from '../src/core.js';
+import { addDays, createReminder, localDate, openDatabase, saveSettings } from '../src/core.js';
 import { createGroup, createInvite, joinGroup, saveProfile } from '../src/groups.js';
 
 function auth(userId) {
@@ -31,16 +31,32 @@ test('shared group joins through the bot, isolates members, and notifies each pa
   const group = createGroup(db, 201, 'Семья');
   joinGroup(db, createInvite(db, group, 201), 202);
   const id = createReminder(db, -group, { title: 'Корм', intervalDays: 5, dueDate: today });
+  const fallbackId = createReminder(db, 204, { title: 'Запасной текст', intervalDays: 5, dueDate: today });
+  for (const userId of [202, 204]) saveSettings(db, userId, { notifyTime: '00:00', timeZone: 'UTC', notifyFormat: 'voice' });
   const year = Number(today.slice(0, 4));
   const insertCompletion = db.prepare('INSERT INTO completions (reminder_id, completed_date, completed_by) VALUES (?, ?, ?)');
   insertCompletion.run(id, `${year - 1}-12-31`, 202);
   insertCompletion.run(id, `${year + 1}-01-01`, 202);
   db.close();
+  const synthesisRequests = [];
+  const tts = createServer(async (req, res) => {
+    let text = '';
+    req.setEncoding('utf8');
+    for await (const chunk of req) text += chunk;
+    synthesisRequests.push({ path: req.url, text });
+    if (text.includes('Запасной текст')) {
+      res.writeHead(503).end();
+    } else {
+      res.writeHead(200, { 'content-type': 'audio/ogg' }).end('OggS fixture');
+    }
+  });
+  await new Promise(resolve => tts.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => tts.close(resolve)));
   const child = spawn(process.execPath, ['--import', './test-support/mock-telegram.js', 'src/server.js'], {
     cwd: new URL('..', import.meta.url),
     env: { ...process.env, BOT_TOKEN: 'test-token', WEB_APP_URL: 'https://example.com', DATABASE_PATH: database,
       TELEGRAM_LOG: telegramLog, TELEGRAM_UPDATES: updates, TELEGRAM_BOT_USERNAME: 'example_bot', TELEGRAM_GETME_FAILURES: '1',
-      TIME_ZONE: 'UTC', NOTIFY_TIME: '00:00', PORT: '0' },
+      TIME_ZONE: 'UTC', NOTIFY_TIME: '00:00', PORT: '0', TTS_URL: `http://127.0.0.1:${tts.address().port}/synthesize` },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let errors = '';
@@ -74,12 +90,32 @@ test('shared group joins through the bot, isolates members, and notifies each pa
     throw new Error(`Timed out: ${errors}`);
   }
   await waitFor(async () => {
-    try { return (await readFile(telegramLog, 'utf8')).trim().split('\n').length >= 2; }
+    try { return (await readFile(telegramLog, 'utf8')).trim().split('\n').length >= 3; }
     catch (error) { if (error.code === 'ENOENT') return false; throw error; }
   });
   const sent = (await readFile(telegramLog, 'utf8')).trim().split('\n').map(JSON.parse);
-  assert.deepEqual(sent.map(message => message.body.chat_id).sort(), [201, 202]);
-  assert.ok(sent.every(message => message.body.text.includes('Общая группа: Семья')));
+  assert.deepEqual(sent.map(message => [Number(message.body.chat_id), message.url.split('/').at(-1)]).sort((a, b) => a[0] - b[0]),
+    [[201, 'sendMessage'], [202, 'sendVoice'], [204, 'sendMessage']]);
+  const text = sent.find(message => message.body.chat_id === 201).body;
+  const voice = sent.find(message => message.body.chat_id === '202').body;
+  assert.equal(voice.caption.replaceAll('\r\n', '\n'), text.text);
+  assert.match(text.text, /Корм\nОбщая группа: Семья$/);
+  assert.deepEqual(voice.reply_markup, text.reply_markup);
+  assert.deepEqual(voice.voice, { name: 'reminder.ogg', type: 'audio/ogg', contents: 'OggS fixture' });
+  assert.match(sent.find(message => message.body.chat_id === 204).body.text, /Запасной текст/);
+  assert.deepEqual(synthesisRequests.sort((a, b) => a.text.localeCompare(b.text)), [
+    { path: '/synthesize', text: 'Сегодня: Запасной текст' },
+    { path: '/synthesize', text: 'Сегодня: Корм. Общая группа: Семья' },
+  ]);
+  const deliveries = new DatabaseSync(database, { readOnly: true });
+  try {
+    const personal = deliveries.prepare('SELECT notified_date FROM reminders WHERE id = ?');
+    const shared = deliveries.prepare('SELECT user_id, notified_date FROM group_notifications WHERE reminder_id = ? ORDER BY user_id');
+    await waitFor(() => personal.get(fallbackId).notified_date === today &&
+      shared.all(id).filter(row => row.notified_date === today).length === 2);
+  } finally {
+    deliveries.close();
+  }
   assert.deepEqual((await (await request('/api/reminders', 201)).json()).reminders, []);
   assert.equal((await request('/api/reminders', 203, {}, group)).status, 403);
   assert.equal((await request(`/api/reminders/${id}/complete`, 202, {
@@ -92,6 +128,9 @@ test('shared group joins through the bot, isolates members, and notifies each pa
     method: 'POST', body: JSON.stringify({ dueDate: today, version: 0 }),
   }, group)).status, 200);
   const shared = await (await request('/api/reminders', 201, {}, group)).json();
+  assert.equal(shared.voiceAvailable, true);
+  const memberSettings = await (await request('/api/reminders', 202, {}, group)).json();
+  assert.equal(memberSettings.settings.notifyFormat, 'voice');
   assert.equal(shared.reminders[0].is_checked, 1);
   assert.equal(shared.completions[0].completed_by, 202);
   assert.equal(shared.completions.length, 1);
@@ -149,6 +188,7 @@ test('HTTP API isolates users, completes reminders once, and sends due notificat
   const db = openDatabase(database);
   createReminder(db, 101, { title: 'На сегодня', intervalDays: 5, dueDate: today });
   const overdueId = createReminder(db, 103, { title: 'Просроченное дело', intervalDays: 5, dueDate: addDays(today, -2) });
+  saveSettings(db, 103, { notifyTime: '00:00', timeZone: 'UTC', notifyFormat: 'voice' });
   const alreadyNotifiedId = createReminder(db, 104, { title: 'Уже напомнили', intervalDays: 5, dueDate: addDays(today, -1) });
   createReminder(db, 105, { title: 'Будущее дело', intervalDays: 5, dueDate: addDays(today, 1) });
   const year = Number(today.slice(0, 4));
@@ -161,7 +201,7 @@ test('HTTP API isolates users, completes reminders once, and sends due notificat
   const child = spawn(process.execPath, ['--import', './test-support/mock-telegram.js', 'src/server.js'], {
     cwd: new URL('..', import.meta.url),
     env: { ...process.env, BOT_TOKEN: 'test-token', WEB_APP_URL: 'https://example.com', DATABASE_PATH: database,
-      TELEGRAM_LOG: telegramLog, TIME_ZONE: 'UTC', NOTIFY_TIME: '00:00', PORT: '0' },
+      TELEGRAM_LOG: telegramLog, TIME_ZONE: 'UTC', NOTIFY_TIME: '00:00', PORT: '0', TTS_URL: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let errors = '';
@@ -256,12 +296,13 @@ test('HTTP API isolates users, completes reminders once, and sends due notificat
   assert.equal((await request(`/api/categories/${secondCategory.id}`, 101, {
     method: 'PUT', body: JSON.stringify({ name: 'Чужая', color: '#123456' }),
   })).status, 400);
-  const settings = { notifyTime: '18:45', timeZone: 'Asia/Tokyo' };
+  const settings = { notifyTime: '18:45', timeZone: 'Asia/Tokyo', notifyFormat: 'voice' };
   assert.equal((await request('/api/settings', 101, { method: 'PUT', body: JSON.stringify(settings) })).status, 200);
   const firstUserSettings = await (await request('/api/reminders', 101)).json();
   assert.deepEqual(firstUserSettings.settings, settings);
   assert.equal(firstUserSettings.today, localDate(new Date(), 'Asia/Tokyo'));
-  assert.deepEqual((await (await request('/api/reminders', 102)).json()).settings, { notifyTime: '00:00', timeZone: 'UTC' });
+  assert.equal(firstUserSettings.voiceAvailable, false);
+  assert.deepEqual((await (await request('/api/reminders', 102)).json()).settings, { notifyTime: '00:00', timeZone: 'UTC', notifyFormat: 'text' });
   assert.equal((await request('/api/settings', 101, { method: 'PUT', body: JSON.stringify({ notifyTime: '20:00', timeZone: 'invalid' }) })).status, 400);
   assert.deepEqual((await (await request('/api/reminders', 101)).json()).settings, settings);
   for (let i = 0; i < 120; i++) assert.equal((await request('/api/reminders', 106)).status, 200);

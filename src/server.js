@@ -14,12 +14,14 @@ const listenHost = demoMode ? demoHost : process.env.LISTEN_HOST || '127.0.0.1';
 const timeZone = process.env.TIME_ZONE || 'Europe/Moscow';
 const notifyTime = process.env.NOTIFY_TIME || '09:00';
 const defaults = { notifyTime, timeZone };
+const ttsUrl = !demoMode && process.env.TTS_URL ? new URL(process.env.TTS_URL) : null;
 const port = Number(process.env.PORT || 3000);
 if (!demoMode && (!token || !webAppUrl)) throw new Error('Set BOT_TOKEN and WEB_APP_URL');
 if (!demoMode && new URL(webAppUrl).protocol !== 'https:') throw new Error('WEB_APP_URL must use HTTPS');
 if (demoMode && !['127.0.0.1', '0.0.0.0'].includes(demoHost)) throw new Error('Invalid DEMO_LISTEN_HOST');
 if (!demoMode && !['127.0.0.1', '0.0.0.0'].includes(listenHost)) throw new Error('Invalid LISTEN_HOST');
 if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(notifyTime)) throw new Error('Invalid NOTIFY_TIME');
+if (ttsUrl && !['http:', 'https:'].includes(ttsUrl.protocol)) throw new Error('TTS_URL must use HTTP or HTTPS');
 new Intl.DateTimeFormat('en', { timeZone });
 const databasePath = demoMode ? './data/demo.sqlite' : process.env.DATABASE_PATH || './data/reminder.sqlite';
 await mkdir(dirname(databasePath), { recursive: true });
@@ -33,8 +35,10 @@ class PayloadTooLargeError extends InputError {}
 class UnsupportedMediaTypeError extends InputError {}
 
 async function telegram(method, body, signal) {
+  const multipart = body instanceof FormData;
   const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal,
+    method: 'POST', signal,
+    ...(multipart ? { body } : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   });
   const result = await response.json();
   if (!response.ok || !result.ok) throw new Error(`Telegram ${method}: ${result.description || response.status}`);
@@ -89,6 +93,45 @@ async function pollBot() {
   }
 }
 
+async function synthesizeNotification(text) {
+  const response = await fetch(ttsUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'text/plain; charset=utf-8' },
+    body: text.replaceAll('\n', '. '),
+    redirect: 'error',
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok || response.headers.get('content-type') !== 'audio/ogg') {
+    await response.body?.cancel();
+    throw new Error(`TTS returned HTTP ${response.status} instead of Ogg audio`);
+  }
+  const audio = Buffer.from(await response.arrayBuffer());
+  if (audio.subarray(0, 4).toString() !== 'OggS') {
+    throw new Error('TTS returned invalid Ogg audio');
+  }
+  return new Blob([audio], { type: 'audio/ogg' });
+}
+
+function pendingNotification({ id, recipient_id: recipientId }) {
+  const current = db.prepare(`SELECT r.*, s.notify_time, s.time_zone, s.notify_format FROM reminders r
+    LEFT JOIN user_settings s ON s.user_id = ? WHERE r.id = ?`).get(recipientId, id);
+  if (!current || (current.user_id > 0 && current.user_id !== recipientId)) return null;
+  if (current.user_id < 0) {
+    const member = db.prepare('SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?').get(-current.user_id, recipientId);
+    if (!member) return null;
+    current.notified_date = db.prepare(`SELECT notified_date FROM group_notifications
+      WHERE reminder_id = ? AND user_id = ? AND cycle = ?`)
+      .get(current.id, recipientId, current.notification_cycle)?.notified_date ?? null;
+  }
+  const reminder = scheduledNotification(current, new Date(), defaults);
+  if (!reminder) return null;
+  const sharedGroup = reminder.user_id < 0
+    ? db.prepare('SELECT name FROM shared_groups WHERE id = ?').get(-reminder.user_id)
+    : null;
+  const text = `${reminder.due_date < reminder.today ? 'Просрочено' : 'Сегодня'}: ${reminder.title}${sharedGroup ? `\nОбщая группа: ${sharedGroup.name}` : ''}${reminder.group_name ? `\nКатегория: ${reminder.group_name}` : ''}`;
+  return { ...reminder, text };
+}
+
 let sending = false;
 async function sendNotifications() {
   if (sending) return;
@@ -97,27 +140,31 @@ async function sendNotifications() {
     const reminders = dueNotifications(db, new Date(), defaults);
     for (const candidate of reminders) {
       try {
-        const current = db.prepare(`SELECT r.*, s.notify_time, s.time_zone FROM reminders r
-          LEFT JOIN user_settings s ON s.user_id = ? WHERE r.id = ?`).get(candidate.recipient_id, candidate.id);
-        if (!current || (current.user_id > 0 && current.user_id !== candidate.recipient_id)) continue;
-        if (current.user_id < 0) {
-          const member = db.prepare('SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?')
-            .get(-current.user_id, candidate.recipient_id);
-          if (!member) continue;
-          current.notified_date = db.prepare(`SELECT notified_date FROM group_notifications
-            WHERE reminder_id = ? AND user_id = ? AND cycle = ?`)
-            .get(current.id, candidate.recipient_id, current.notification_cycle)?.notified_date ?? null;
-        }
-        const reminder = current && scheduledNotification(current, new Date(), defaults);
+        let reminder = pendingNotification(candidate);
         if (!reminder) continue;
-        const sharedGroup = reminder.user_id < 0
-          ? db.prepare('SELECT name FROM shared_groups WHERE id = ?').get(-reminder.user_id)
-          : null;
-        await telegram('sendMessage', {
-          chat_id: candidate.recipient_id,
-          text: `${reminder.due_date < reminder.today ? 'Просрочено' : 'Сегодня'}: ${reminder.title}${sharedGroup ? `\nОбщая группа: ${sharedGroup.name}` : ''}${reminder.group_name ? `\nКатегория: ${reminder.group_name}` : ''}`,
-          reply_markup: keyboard,
-        });
+        let voice;
+        if (ttsUrl && reminder.notify_format === 'voice') {
+          const caption = reminder.text;
+          try {
+            voice = await synthesizeNotification(caption);
+          } catch (error) {
+            console.error(`Notification ${candidate.id} synthesis failed; using text:`, error.message);
+          }
+          // A reminder, group membership, or the delivery preference can change during synthesis.
+          reminder = pendingNotification(candidate);
+          if (!reminder) continue;
+          if (reminder.notify_format !== 'voice' || reminder.text !== caption) voice = undefined;
+        }
+        if (voice) {
+          const form = new FormData();
+          form.set('chat_id', String(candidate.recipient_id));
+          form.set('voice', voice, 'reminder.ogg');
+          form.set('caption', reminder.text);
+          form.set('reply_markup', JSON.stringify(keyboard));
+          await telegram('sendVoice', form, AbortSignal.timeout(20000));
+        } else {
+          await telegram('sendMessage', { chat_id: candidate.recipient_id, text: reminder.text, reply_markup: keyboard });
+        }
         if (reminder.user_id > 0) {
           db.prepare('UPDATE reminders SET notified_date = ? WHERE id = ? AND due_date = ? AND version = ?')
             .run(reminder.today, reminder.id, reminder.due_date, reminder.version);
@@ -290,7 +337,7 @@ async function handle(req, res) {
       ORDER BY c.completed_date DESC, c.id DESC`).all(scopeId, `${year}-01-01`, `${year + 1}-01-01`);
     const groups = listGroups(db, userId);
     const stats = scopeId < 0 ? groupStats(db, -scopeId, userId) : null;
-    return respond(res, 200, { reminders, completions, categories, today, settings, groups, stats, userId, demo: demoMode });
+    return respond(res, 200, { reminders, completions, categories, today, settings, groups, stats, userId, demo: demoMode, voiceAvailable: Boolean(ttsUrl) });
   }
   if (req.method === 'PUT' && url.pathname === '/api/settings') {
     try {
