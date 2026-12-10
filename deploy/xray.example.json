@@ -1,0 +1,35 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "listen": "0.0.0.0",
+      "port": 8080,
+      "protocol": "http"
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "address": "VPN_SERVER_ADDRESS",
+        "port": 443,
+        "id": "VPN_USER_UUID",
+        "encryption": "none",
+        "flow": ""
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "SNI",
+          "fingerprint": "chrome",
+          "password": "REALITY_PUBLIC_KEY",
+          "shortId": "",
+          "spiderX": "/"
+        }
+      }
+    }
+  ]
+}
