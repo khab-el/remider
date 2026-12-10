@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d0e15">
+  <title>Напоминания</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div><p id="today-label" class="eyebrow">ВАШИ ДЕЛА</p><h1>Напоминания</h1></div>
+      <div class="add-actions">
+        <button id="add-toggle" class="add-button" type="button">+ Дело</button>
+        <button id="add-routine" class="add-button" type="button">+ Рутина</button>
+      </div>
+    </header>
+    <p id="demo-notice" class="demo-notice" hidden>Деморежим: тестовые данные, уведомления не отправляются.</p>
+    <p id="error" class="error" role="alert" hidden></p>
+    <dialog id="add-dialog" aria-labelledby="add-title">
+      <form id="add-form">
+        <div class="dialog-heading">
+          <div><p class="eyebrow" id="form-eyebrow">НОВОЕ ДЕЛО</p><h2 id="add-title">Напоминание</h2></div>
+          <button id="add-close" class="icon-button" type="button" aria-label="Закрыть">×</button>
+        </div>
+        <p id="form-error" class="error" role="alert" hidden></p>
+        <label>Что нужно сделать<input name="title" maxlength="120" placeholder="Например, поменять пелёнку" required></label>
+        <label>Группа <span class="muted">(необязательно)</span><input name="group" maxlength="60" list="group-options" placeholder="Например, Дом"></label>
+        <datalist id="group-options"></datalist>
+        <label>Повторение
+          <select name="repeatMode">
+            <option value="completion">После выполнения</option>
+            <option value="daily">Каждый день</option>
+            <option value="weekly">Каждую неделю</option>
+            <option value="weekdays">По дням недели</option>
+          </select>
+        </label>
+        <fieldset id="weekdays-field" hidden>
+          <legend>Дни недели</legend>
+          <div class="weekday-options">
+            <label><input type="checkbox" name="weekday" value="1">Пн</label><label><input type="checkbox" name="weekday" value="2">Вт</label><label><input type="checkbox" name="weekday" value="3">Ср</label><label><input type="checkbox" name="weekday" value="4">Чт</label><label><input type="checkbox" name="weekday" value="5">Пт</label><label><input type="checkbox" name="weekday" value="6">Сб</label><label><input type="checkbox" name="weekday" value="0">Вс</label>
+          </div>
+        </fieldset>
+        <div class="form-row">
+          <label id="interval-field">Каждые, дней<input name="intervalDays" type="number" min="1" max="3650" value="5" required></label>
+          <label>Первый срок<input name="dueDate" type="date" required></label>
+        </div>
+        <label>Время уведомления <span class="muted">(необязательно)</span><input name="reminderTime" type="time"></label>
+        <label id="steps-field" hidden>Шаги рутины <span class="muted">(по одному на строку)</span><textarea name="steps" rows="4" placeholder="Стакан воды&#10;Разминка"></textarea></label>
+        <label id="missed-field" hidden>Пропущенные повторения
+          <select name="missedPolicy">
+            <option value="skip">Пропускать, следующий срок после выполнения</option>
+            <option value="queue">Выполнять пропущенные по очереди</option>
+          </select>
+        </label>
+        <p id="form-hint" class="hint">Следующий срок считается от дня выполнения.</p>
+        <button class="primary full-width" type="submit">Сохранить</button>
+      </form>
+    </dialog>
+    <dialog id="category-dialog" aria-labelledby="category-title">
+      <form id="category-form">
+        <div class="dialog-heading">
+          <h2 id="category-title">Категория</h2>
+          <button id="category-close" class="icon-button" type="button" aria-label="Закрыть">×</button>
+        </div>
+        <p id="category-error" class="error" role="alert" hidden></p>
+        <label>Название категории<input name="name" maxlength="60" required></label>
+        <label>Цвет категории<input name="color" type="color" value="#8e6eeb"></label>
+        <button class="primary full-width" type="submit">Сохранить категорию</button>
+      </form>
+    </dialog>
+    <section id="list-view" aria-label="Список напоминаний">
+      <div class="date-navigation">
+        <button id="previous-day" type="button" aria-label="Предыдущий день">‹</button>
+        <h2 id="selected-day-label"></h2>
+        <button id="next-day" type="button" aria-label="Следующий день">›</button>
+      </div>
+      <div id="week-strip" class="week-strip" aria-label="Дни недели"></div>
+      <div id="next-card" class="next-card"></div>
+      <div class="section-heading"><h2>Мои дела</h2><span id="reminder-count" class="muted"></span></div>
+      <div id="reminder-list"></div>
+    </section>
+    <section id="calendar-view" hidden>
+      <div class="calendar-header">
+        <button id="previous-month" type="button" aria-label="Предыдущий месяц">‹</button>
+        <h2 id="month-label"></h2>
+        <button id="next-month" type="button" aria-label="Следующий месяц">›</button>
+      </div>
+      <div id="calendar" class="calendar"></div>
+      <div id="day-summary"></div>
+      <p class="hint">Календарь показывает текущие сроки и выполненные дела. Будущие повторы зависят от даты выполнения.</p>
+    </section>
+    <section id="history-view" hidden>
+      <div class="section-heading"><div><p class="eyebrow">ВАША ИСТОРИЯ</p><h2>Выполнено</h2></div></div>
+      <div id="history-list"></div>
+    </section>
+    <section id="routines-view" hidden>
+      <div class="section-heading"><div><p class="eyebrow">ШАГ ЗА ШАГОМ</p><h2>Рутины</h2></div></div>
+      <div id="routine-list"></div>
+    </section>
+    <section id="settings-view" hidden>
+      <div class="section-heading"><div><p class="eyebrow">ПОД ВАШ РИТМ</p><h2>Уведомления</h2></div></div>
+      <form id="settings-form" class="card">
+        <label>Время напоминания<input name="notifyTime" type="time" required></label>
+        <label>Часовой пояс<input name="timeZone" type="text" list="time-zones" placeholder="Europe/Moscow" autocomplete="off" required></label>
+        <datalist id="time-zones"></datalist>
+        <p class="hint">В это время бот напомнит о делах в день срока и каждый день после него. Дата выполнения также определяется в этом часовом поясе.</p>
+        <p id="settings-message" class="settings-message" role="status" hidden></p>
+        <button class="primary full-width" type="submit">Сохранить настройки</button>
+      </form>
+      <div class="section-heading"><h2>Категории</h2><button id="add-category" class="icon-button" type="button" aria-label="Добавить категорию">+</button></div>
+      <div id="category-list"></div>
+    </section>
+    <nav class="tabs" aria-label="Разделы">
+      <button type="button" class="active" data-tab="list" aria-current="page"><span aria-hidden="true">☰</span>Дела</button>
+      <button type="button" data-tab="calendar"><span aria-hidden="true">▦</span>Календарь</button>
+      <button type="button" data-tab="history"><span aria-hidden="true">✓</span>История</button>
+      <button type="button" data-tab="routines"><span aria-hidden="true">↻</span>Рутины</button>
+      <button type="button" data-tab="settings"><span aria-hidden="true">⚙</span>Настройки</button>
+    </nav>
+  </main>
+</body>
+</html>

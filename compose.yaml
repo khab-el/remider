@@ -1,0 +1,17 @@
+services:
+  reminder:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN in .env}
+      WEB_APP_URL: ${WEB_APP_URL:?Set WEB_APP_URL in .env}
+      TIME_ZONE: ${TIME_ZONE:-Europe/Moscow}
+      NOTIFY_TIME: ${NOTIFY_TIME:-09:00}
+      DATABASE_PATH: /app/data/reminder.sqlite
+    volumes:
+      - reminder-data:/app/data
+
+volumes:
+  reminder-data:

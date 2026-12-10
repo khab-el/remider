@@ -1,0 +1,113 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { addDays, createReminder, localDate, openDatabase } from '../src/core.js';
+
+function auth(userId) {
+  const params = new URLSearchParams({ auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id: userId }) });
+  const check = [...params.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => `${key}=${value}`).join('\n');
+  const secret = createHmac('sha256', 'WebAppData').update('test-token').digest();
+  params.set('hash', createHmac('sha256', secret).update(check).digest('hex'));
+  return params.toString();
+}
+
+test('HTTP API isolates users, completes reminders once, and sends due notifications', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'reminder-test-'));
+  const database = join(dir, 'db.sqlite');
+  const telegramLog = join(dir, 'telegram.log');
+  const today = localDate(new Date(), 'UTC');
+  const db = openDatabase(database);
+  createReminder(db, 101, { title: 'На сегодня', intervalDays: 5, dueDate: today });
+  const overdueId = createReminder(db, 103, { title: 'Просроченное дело', intervalDays: 5, dueDate: addDays(today, -2) });
+  const alreadyNotifiedId = createReminder(db, 104, { title: 'Уже напомнили', intervalDays: 5, dueDate: addDays(today, -1) });
+  createReminder(db, 105, { title: 'Будущее дело', intervalDays: 5, dueDate: addDays(today, 1) });
+  db.prepare('UPDATE reminders SET notified_date = ? WHERE id = ?').run(addDays(today, -1), overdueId);
+  db.prepare('UPDATE reminders SET notified_date = ? WHERE id = ?').run(today, alreadyNotifiedId);
+  db.close();
+  const child = spawn(process.execPath, ['--import', './test-support/mock-telegram.js', 'src/server.js'], {
+    cwd: new URL('..', import.meta.url),
+    env: { ...process.env, BOT_TOKEN: 'test-token', WEB_APP_URL: 'https://example.com', DATABASE_PATH: database,
+      TELEGRAM_LOG: telegramLog, TIME_ZONE: 'UTC', NOTIFY_TIME: '00:00', PORT: '0' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let errors = '';
+  child.stderr.on('data', chunk => { errors += chunk; });
+  t.after(async () => {
+    if (child.exitCode === null) {
+      child.kill();
+      await new Promise(resolve => child.once('exit', resolve));
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+  const port = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Server did not start: ${errors}`)), 5000);
+    child.stdout.on('data', chunk => {
+      const match = String(chunk).match(/Listening on (\d+)/);
+      if (match) { clearTimeout(timer); resolve(match[1]); }
+    });
+    child.once('error', reject);
+    child.once('exit', code => reject(new Error(`Server exited ${code}: ${errors}`)));
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const request = (path, userId, options = {}) => fetch(base + path, {
+    ...options, headers: { 'x-telegram-init-data': auth(userId), 'content-type': 'application/json' },
+  });
+  assert.equal((await fetch(base + '/')).status, 200);
+  assert.equal((await fetch(base + '/api/reminders')).status, 401);
+  assert.equal((await fetch(base + '/api/reminders', { headers: { 'x-telegram-init-data': auth(102).replace('102', '101') } })).status, 401);
+  assert.deepEqual((await (await request('/api/reminders', 102)).json()).reminders, []);
+  const list = await (await request('/api/reminders', 101)).json();
+  assert.equal(list.reminders.length, 1);
+  const id = list.reminders[0].id;
+  assert.equal((await request(`/api/reminders/${id}/complete`, 102, { method: 'POST', body: JSON.stringify({ dueDate: today, version: 0 }) })).status, 400);
+  assert.equal((await request(`/api/reminders/${id}/complete`, 101, { method: 'POST', body: JSON.stringify({ dueDate: today, version: 0 }) })).status, 200);
+  assert.equal((await request(`/api/reminders/${id}/complete`, 101, { method: 'POST', body: JSON.stringify({ dueDate: today, version: 0 }) })).status, 400);
+  const updated = await (await request('/api/reminders', 101)).json();
+  assert.equal(updated.completions.length, 1);
+  assert.notEqual(updated.reminders[0].due_date, today);
+  const secondCreation = await request('/api/reminders', 102, {
+    method: 'POST', body: JSON.stringify({ title: 'Дело другого пользователя', group: 'Личное', intervalDays: 3, dueDate: today }),
+  });
+  assert.equal(secondCreation.status, 201);
+  const secondId = (await secondCreation.json()).id;
+  assert.equal((await request(`/api/reminders/${secondId}/complete`, 102, {
+    method: 'POST', body: JSON.stringify({ dueDate: today, version: 0 }),
+  })).status, 200);
+  const firstUser = await (await request('/api/reminders', 101)).json();
+  const secondUser = await (await request('/api/reminders', 102)).json();
+  assert.deepEqual(firstUser.reminders.map(reminder => reminder.title), ['На сегодня']);
+  assert.deepEqual(firstUser.completions.map(completion => completion.title), ['На сегодня']);
+  assert.deepEqual(secondUser.reminders.map(reminder => [reminder.title, reminder.group_name]), [['Дело другого пользователя', 'Личное']]);
+  assert.deepEqual(secondUser.completions.map(completion => completion.title), ['Дело другого пользователя']);
+  assert.equal((await request(`/api/reminders/${id}/uncheck`, 102, {
+    method: 'POST', body: JSON.stringify({ dueDate: firstUser.reminders[0].due_date, version: 1 }),
+  })).status, 400);
+  assert.equal((await request(`/api/reminders/${id}`, 102, { method: 'DELETE' })).status, 404);
+  assert.equal((await request(`/api/reminders/${secondId}`, 101, { method: 'DELETE' })).status, 404);
+  assert.equal((await request(`/api/reminders/${secondId}`, 101, {
+    method: 'PUT', body: JSON.stringify({ title: 'Чужое', intervalDays: 3, dueDate: secondUser.reminders[0].due_date, version: 1 }),
+  })).status, 400);
+  const secondCategory = secondUser.categories.find(category => category.name === 'Личное');
+  assert.equal((await request(`/api/categories/${secondCategory.id}`, 101, {
+    method: 'PUT', body: JSON.stringify({ name: 'Чужая', color: '#123456' }),
+  })).status, 400);
+  const settings = { notifyTime: '18:45', timeZone: 'Asia/Tokyo' };
+  assert.equal((await request('/api/settings', 101, { method: 'PUT', body: JSON.stringify(settings) })).status, 200);
+  const firstUserSettings = await (await request('/api/reminders', 101)).json();
+  assert.deepEqual(firstUserSettings.settings, settings);
+  assert.equal(firstUserSettings.today, localDate(new Date(), 'Asia/Tokyo'));
+  assert.deepEqual((await (await request('/api/reminders', 102)).json()).settings, { notifyTime: '00:00', timeZone: 'UTC' });
+  assert.equal((await request('/api/settings', 101, { method: 'PUT', body: JSON.stringify({ notifyTime: '20:00', timeZone: 'invalid' }) })).status, 400);
+  assert.deepEqual((await (await request('/api/reminders', 101)).json()).settings, settings);
+  const sent = (await readFile(telegramLog, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(sent.length, 2);
+  assert.match(sent.find(message => message.body.chat_id === 101).body.text, /Сегодня: На сегодня/);
+  assert.match(sent.find(message => message.body.chat_id === 103).body.text, /Просрочено: Просроченное дело/);
+  const updatedDb = openDatabase(database);
+  assert.equal(updatedDb.prepare('SELECT notified_date FROM reminders WHERE id = ?').get(overdueId).notified_date, today);
+  updatedDb.close();
+});

@@ -1,0 +1,565 @@
+import { completionDisplayDate, dayEntries } from './day-list.js';
+
+const tg = window.Telegram?.WebApp;
+tg?.ready();
+tg?.expand();
+
+const $ = selector => document.querySelector(selector);
+const form = $('#add-form');
+const dialog = $('#add-dialog');
+const settingsForm = $('#settings-form');
+const categoryDialog = $('#category-dialog');
+const categoryForm = $('#category-form');
+let state = { reminders: [], completions: [], today: '' };
+let selectedDate = '';
+let month = '';
+let settingsInitialized = false;
+
+function showError(message) {
+  const element = $('#error');
+  element.textContent = message;
+  element.hidden = !message;
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: { 'content-type': 'application/json', 'x-telegram-init-data': tg?.initData || '' },
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || 'Ошибка запроса');
+  return result;
+}
+
+async function reload() {
+  state = await api('/api/reminders');
+  $('#demo-notice').hidden = !state.demo;
+  if (!settingsInitialized) {
+    settingsForm.elements.notifyTime.value = state.settings.notifyTime;
+    settingsForm.elements.timeZone.value = state.settings.timeZone;
+    settingsInitialized = true;
+  }
+  if (!selectedDate) selectedDate = state.today;
+  if (!month) month = state.today.slice(0, 7);
+  if (!form.elements.dueDate.value) form.elements.dueDate.value = state.today;
+  render();
+}
+
+function text(tag, value, className = '') {
+  const element = document.createElement(tag);
+  element.textContent = value;
+  if (className) element.className = className;
+  return element;
+}
+
+function formatDate(date) {
+  return new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' })
+    .format(new Date(`${date}T00:00:00Z`));
+}
+
+function renderList() {
+  const root = $('#reminder-list');
+  root.replaceChildren();
+  const groups = new Map();
+  const entries = dayEntries(state.reminders, state.completions, state.today, selectedDate);
+  $('#reminder-count').textContent = `${entries.length} всего`;
+  for (const entry of entries) {
+    const { reminder } = entry;
+    const group = reminder.group_name;
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(entry);
+  }
+  $('#group-options').replaceChildren(...state.categories
+    .map(category => { const option = document.createElement('option'); option.value = category.name; return option; }));
+  if (!groups.size) root.append(text('p', 'На этот день дел и рутин нет', 'empty'));
+  for (const [group, items] of groups) {
+    const heading = text('h2', '', 'group-title');
+    const category = state.categories.find(item => item.name === group);
+    if (category) {
+      const dot = text('span', '', 'category-dot');
+      dot.style.backgroundColor = category.color;
+      heading.append(dot);
+    }
+    heading.append(document.createTextNode(group || 'Без группы'));
+    root.append(heading);
+    for (const { reminder, completion, forecast } of items) {
+      root.append(reminder.kind === 'routine'
+        ? routineCard(reminder, forecast ? 'forecast' : completion ? 'completed' : 'pending', completion)
+        : taskCard(reminder, completion, forecast));
+    }
+  }
+}
+
+function canUndo(reminder, completion) {
+  return Boolean(completion && reminder.is_checked && reminder.last_completion_id === completion.id && state.today < reminder.due_date);
+}
+
+function taskCard(reminder, completion, forecast = false, management = false) {
+  const card = document.createElement('article');
+  card.className = 'card routine-card';
+  const heading = document.createElement('div');
+  heading.className = 'routine-heading';
+  const title = document.createElement('div');
+  title.className = 'item-main';
+  title.append(text('h2', reminder.title));
+  const due = forecast ? selectedDate : completion && !management ? completionDisplayDate(completion) : reminder.due_date;
+  const prefix = (!completion || management) && due < state.today ? 'Просрочено · ' : '';
+  title.append(text('div', `${prefix}${formatDate(due)} · ${repeatDescription(reminder)}${reminder.reminder_time ? ` · ${reminder.reminder_time}` : ''}`, `item-detail${prefix ? ' overdue' : ''}`));
+  const edit = text('button', 'Изменить', 'edit-button');
+  edit.type = 'button';
+  edit.setAttribute('aria-label', `Изменить: ${reminder.title}`);
+  edit.addEventListener('click', () => openForm(reminder));
+  heading.append(title, edit);
+  card.append(heading);
+  const line = document.createElement('div');
+  line.className = 'routine-step task-status';
+  const checked = management ? Boolean(reminder.is_checked) : Boolean(completion);
+  const check = text('button', checked ? '✓' : '', 'check');
+  check.type = 'button';
+  check.setAttribute('role', 'checkbox');
+  check.setAttribute('aria-checked', String(checked));
+  const action = checked ? (management && due <= state.today ? 'Начать новый цикл' : 'Отменить выполнение') : 'Отметить выполненным';
+  check.setAttribute('aria-label', `${action}: ${reminder.title}`);
+  check.disabled = forecast || (!management && Boolean(completion) && !canUndo(reminder, completion));
+  check.addEventListener('click', async () => {
+    if (checked) return uncheck(reminder);
+    check.disabled = true;
+    try {
+      await api(`/api/reminders/${reminder.id}/complete`, { method: 'POST', body: JSON.stringify({
+        dueDate: reminder.due_date, version: reminder.version, startNextCycle: Boolean(reminder.is_checked),
+      }) });
+      showError('');
+      await reload();
+    } catch (error) {
+      showError(error.message);
+      check.disabled = false;
+    }
+  });
+  line.append(check, text('span', forecast ? 'Будущий повтор — пока нельзя выполнить' : checked ? 'Выполнено' : 'Отметить выполненным'));
+  card.append(line);
+  if (management && checked && due <= state.today) {
+    card.append(text('div', 'Снимите галочку, чтобы начать новый цикл', 'item-detail'));
+  }
+  const remove = text('button', 'Удалить дело', 'delete-text');
+  remove.type = 'button';
+  remove.setAttribute('aria-label', `Удалить: ${reminder.title}`);
+  remove.addEventListener('click', () => removeReminder(reminder));
+  card.append(remove);
+  return card;
+}
+
+function repeatDescription(reminder) {
+  if (reminder.repeat_mode === 'daily') return 'каждый день';
+  if (reminder.repeat_mode === 'weekly') return 'каждую неделю';
+  if (reminder.repeat_mode === 'weekdays') {
+    const days = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
+    return reminder.weekdays.map(day => days[day]).join(', ');
+  }
+  return `каждые ${reminder.interval_days} дн. после выполнения`;
+}
+
+function renderOverview() {
+  $('#today-label').textContent = formatDate(state.today);
+  $('#selected-day-label').textContent = formatDate(selectedDate);
+  const next = $('#next-card');
+  next.replaceChildren(text('p', 'Ближайший срок', 'eyebrow'));
+  const reminder = state.reminders[0];
+  if (reminder) {
+    next.append(text('p', reminder.title, 'next-title'));
+    next.append(text('div', `${formatDate(reminder.due_date)}${reminder.group_name ? ` · ${reminder.group_name}` : ''}`, 'next-detail'));
+  } else {
+    next.append(text('p', 'Пока всё свободно', 'next-title'));
+    next.append(text('div', 'Добавьте первое напоминание', 'next-detail'));
+  }
+  const strip = $('#week-strip');
+  strip.replaceChildren();
+  const selected = new Date(`${selectedDate}T00:00:00Z`);
+  const first = (selected.getUTCDay() + 6) % 7;
+  for (let i = 0; i < 7; i++) {
+    const date = new Date(selected);
+    date.setUTCDate(date.getUTCDate() - first + i);
+    const key = date.toISOString().slice(0, 10);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'week-day';
+    button.setAttribute('aria-label', formatDate(key));
+    button.setAttribute('aria-pressed', String(key === selectedDate));
+    if (key === state.today) button.classList.add('today');
+    if (key === selectedDate) button.classList.add('selected');
+    if (dayEntries(state.reminders, state.completions, state.today, key).length) button.classList.add('has-events');
+    button.append(text('span', new Intl.DateTimeFormat('ru-RU', { weekday: 'short', timeZone: 'UTC' }).format(date)),
+      text('strong', String(date.getUTCDate())), text('span', '', 'week-dot'));
+    button.addEventListener('click', () => {
+      selectedDate = key;
+      month = key.slice(0, 7);
+      renderOverview();
+      renderList();
+      renderCalendar();
+    });
+    strip.append(button);
+  }
+}
+
+function renderCalendar() {
+  const [year, monthNumber] = month.split('-').map(Number);
+  $('#month-label').textContent = new Intl.DateTimeFormat('ru-RU', { month: 'long', year: 'numeric', timeZone: 'UTC' })
+    .format(new Date(Date.UTC(year, monthNumber - 1, 1)));
+  const calendar = $('#calendar');
+  calendar.replaceChildren(...['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'].map(day => text('div', day, 'weekday')));
+  const firstDay = new Date(Date.UTC(year, monthNumber - 1, 1)).getUTCDay();
+  for (let i = 0; i < (firstDay + 6) % 7; i++) calendar.append(document.createElement('div'));
+  const days = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
+  for (let day = 1; day <= days; day++) {
+    const date = `${month}-${String(day).padStart(2, '0')}`;
+    const button = text('button', String(day), 'day');
+    button.type = 'button';
+    if (date === state.today) button.classList.add('today');
+    if (date === selectedDate) button.classList.add('selected');
+    if (state.reminders.some(r => r.due_date === date) || state.completions.some(c => c.completed_date === date)) button.classList.add('has-events');
+    button.addEventListener('click', () => { selectedDate = date; renderOverview(); renderList(); renderCalendar(); });
+    calendar.append(button);
+  }
+  const summary = $('#day-summary');
+  summary.replaceChildren(text('h2', formatDate(selectedDate)));
+  const due = state.reminders.filter(r => r.due_date === selectedDate);
+  const done = state.completions.filter(c => c.completed_date === selectedDate);
+  if (!due.length && !done.length) summary.append(text('p', 'Нет событий', 'empty'));
+  for (const item of due) summary.append(text('p', `○ ${item.title}${item.group_name ? ` · ${item.group_name}` : ''}`));
+  for (const item of done) summary.append(text('p', `✓ ${item.title}${item.group_name ? ` · ${item.group_name}` : ''}`));
+}
+
+function routineStats(reminder) {
+  const days = new Set(state.completions.filter(item => item.reminder_id === reminder.id).map(item => item.completed_date));
+  const date = new Date(`${state.today}T00:00:00Z`);
+  const dayKey = () => date.toISOString().slice(0, 10);
+  let week = 0;
+  for (let i = 0; i < 7; i++) {
+    if (days.has(dayKey())) week++;
+    date.setUTCDate(date.getUTCDate() - 1);
+  }
+  const cursor = new Date(`${state.today}T00:00:00Z`);
+  if (!days.has(cursor.toISOString().slice(0, 10))) cursor.setUTCDate(cursor.getUTCDate() - 1);
+  let streak = 0;
+  while (days.has(cursor.toISOString().slice(0, 10))) {
+    streak++;
+    cursor.setUTCDate(cursor.getUTCDate() - 1);
+  }
+  return { week, streak };
+}
+
+function renderRoutines() {
+  const root = $('#routine-list');
+  root.replaceChildren();
+  const tasks = state.reminders.filter(item => item.kind === 'task');
+  const routines = state.reminders.filter(item => item.kind === 'routine');
+  if (!tasks.length && !routines.length) root.append(text('p', 'Пока нет дел и рутин', 'empty'));
+  if (tasks.length) {
+    root.append(text('h2', 'Базовые дела', 'group-title'));
+    for (const reminder of tasks) root.append(taskCard(reminder, null, false, true));
+  }
+  if (routines.length) root.append(text('h2', 'Рутины', 'group-title'));
+  for (const reminder of routines) root.append(routineCard(reminder, 'management'));
+}
+
+function routineCard(reminder, mode, completion = null) {
+    const card = document.createElement('article');
+    card.className = 'card routine-card';
+    const heading = document.createElement('div');
+    heading.className = 'routine-heading';
+    const title = document.createElement('div');
+    title.className = 'item-main';
+    const due = mode === 'forecast' ? selectedDate : completion ? completionDisplayDate(completion) : reminder.due_date;
+    const prefix = mode === 'pending' && due < state.today ? 'Просрочено · ' : '';
+    title.append(text('h2', reminder.title), text('div', `${prefix}${formatDate(due)} · ${repeatDescription(reminder)}${reminder.reminder_time ? ` · ${reminder.reminder_time}` : ''}`, `item-detail${prefix ? ' overdue' : ''}`));
+    const edit = text('button', 'Изменить', 'edit-button');
+    edit.type = 'button';
+    edit.setAttribute('aria-label', `Изменить рутину: ${reminder.title}`);
+    edit.addEventListener('click', () => openForm(reminder));
+    heading.append(title, edit);
+    card.append(heading);
+    const stats = routineStats(reminder);
+    card.append(text('div', `Последние 7 дней: ${stats.week} · Серия: ${stats.streak} дн.`, 'routine-stats'));
+    if (mode === 'forecast') card.append(text('div', 'Будущий повтор — пока нельзя выполнить', 'item-detail'));
+    const steps = document.createElement('div');
+    steps.className = 'routine-steps';
+    const showSteps = mode !== 'completed' || (reminder.is_checked && reminder.last_completion_id === completion.id);
+    for (const step of showSteps ? reminder.steps : []) {
+      const line = document.createElement('div');
+      line.className = 'routine-step';
+      const stepChecked = mode === 'forecast' || (mode === 'pending' && reminder.is_checked) ? false : Boolean(step.is_checked);
+      const check = text('button', stepChecked ? '✓' : '', 'check');
+      check.type = 'button';
+      check.setAttribute('role', 'checkbox');
+      check.setAttribute('aria-checked', String(stepChecked));
+      check.setAttribute('aria-label', `${step.title}: ${reminder.title}`);
+      check.disabled = mode === 'completed' || mode === 'forecast' || (mode === 'management' && Boolean(reminder.is_checked));
+      check.addEventListener('click', async () => {
+        check.disabled = true;
+        try {
+          await api(`/api/routines/${reminder.id}/steps/${step.id}`, {
+            method: 'POST', body: JSON.stringify({ checked: !stepChecked, version: reminder.version,
+              startNextCycle: mode === 'pending' && Boolean(reminder.is_checked), dueDate: reminder.due_date }),
+          });
+          showError('');
+          await reload();
+        } catch (error) {
+          showError(error.message);
+          check.disabled = false;
+        }
+      });
+      line.append(check, text('span', step.title));
+      steps.append(line);
+    }
+    if (showSteps) card.append(steps);
+    else card.append(text('div', 'Выполнено', 'item-detail'));
+    if ((mode === 'management' && reminder.is_checked && state.today < reminder.due_date) || canUndo(reminder, completion)) {
+      const undo = text('button', 'Отменить выполнение', 'restore-button');
+      undo.type = 'button';
+      undo.addEventListener('click', () => uncheck(reminder));
+      card.append(undo);
+    }
+    const remove = text('button', 'Удалить рутину', 'delete-text');
+    remove.type = 'button';
+    remove.addEventListener('click', () => removeReminder(reminder));
+    card.append(remove);
+    return card;
+}
+
+async function uncheck(reminder) {
+  try {
+    await api(`/api/reminders/${reminder.id}/uncheck`, {
+      method: 'POST', body: JSON.stringify({ dueDate: reminder.due_date, version: reminder.version }),
+    });
+    showError('');
+    await reload();
+  } catch (error) { showError(error.message); }
+}
+
+async function removeReminder(reminder) {
+  if (!window.confirm('Удалить напоминание и историю его выполнения?')) return;
+  try {
+    await api(`/api/reminders/${reminder.id}`, { method: 'DELETE' });
+    showError('');
+    await reload();
+  } catch (error) { showError(error.message); }
+}
+
+function renderHistory() {
+  const root = $('#history-list');
+  root.replaceChildren();
+  if (!state.completions.length) root.append(text('p', 'Здесь появятся выполненные дела и рутины', 'empty'));
+  let day = '';
+  for (const completion of state.completions) {
+    if (day !== completion.completed_date) {
+      day = completion.completed_date;
+      root.append(text('h2', formatDate(day), 'group-title'));
+    }
+    const item = document.createElement('div');
+    item.className = 'item history-item';
+    const details = document.createElement('div');
+    details.className = 'item-main';
+    details.append(text('div', completion.title, 'item-title'));
+    details.append(text('div', `${completion.kind === 'routine' ? 'Рутина' : 'Дело'}${completion.group_name ? ` · ${completion.group_name}` : ''}${completion.scheduled_date && completion.scheduled_date !== completion.completed_date ? ` · срок ${formatDate(completion.scheduled_date)}` : ''}`, 'item-detail'));
+    item.append(text('span', '✓'), details);
+    const reminder = state.reminders.find(r => r.id === completion.reminder_id);
+    if (reminder && reminder.is_checked && reminder.last_completion_id === completion.id && state.today < reminder.due_date) {
+      const restore = text('button', 'Отменить', 'restore-button');
+      restore.type = 'button';
+      restore.setAttribute('aria-label', `Отменить выполнение: ${completion.title}`);
+      restore.addEventListener('click', () => uncheck(reminder));
+      item.append(restore);
+    }
+    root.append(item);
+  }
+}
+
+function openCategory(category = null) {
+  categoryForm.reset();
+  categoryForm.dataset.id = category?.id || '';
+  categoryForm.elements.name.value = category?.name || '';
+  categoryForm.elements.color.value = category?.color || '#8e6eeb';
+  $('#category-error').hidden = true;
+  categoryDialog.showModal();
+  categoryForm.elements.name.focus();
+}
+
+function renderCategories() {
+  const root = $('#category-list');
+  root.replaceChildren();
+  if (!state.categories.length) root.append(text('p', 'Категорий пока нет', 'empty'));
+  for (const category of state.categories) {
+    const item = document.createElement('div');
+    item.className = 'item history-item';
+    const dot = text('span', '', 'category-dot');
+    dot.style.backgroundColor = category.color;
+    const name = text('span', category.name, 'item-main');
+    const edit = text('button', 'Изменить', 'edit-button');
+    edit.type = 'button';
+    edit.setAttribute('aria-label', `Изменить категорию: ${category.name}`);
+    edit.addEventListener('click', () => openCategory(category));
+    item.append(dot, name, edit);
+    root.append(item);
+  }
+}
+
+function render() { renderOverview(); renderList(); renderCalendar(); renderHistory(); renderRoutines(); renderCategories(); }
+
+function updateFormFields() {
+  const isRoutine = form.dataset.kind === 'routine';
+  const fixed = form.elements.repeatMode.value !== 'completion';
+  $('#interval-field').hidden = fixed;
+  $('#weekdays-field').hidden = form.elements.repeatMode.value !== 'weekdays';
+  $('#steps-field').hidden = !isRoutine;
+  $('#missed-field').hidden = !isRoutine || !fixed;
+  form.elements.steps.required = isRoutine;
+  $('#form-hint').textContent = form.dataset.checked === '1'
+    ? 'Чтобы изменить расписание или шаги, сначала снимите галочку.'
+    : fixed ? 'Следующий срок сохраняет выбранное расписание.' : 'Следующий срок считается от дня выполнения.';
+}
+
+function openForm(reminder = null, kind = 'task') {
+  form.reset();
+  form.dataset.id = reminder?.id || '';
+  form.dataset.version = reminder?.version ?? '';
+  form.dataset.kind = reminder?.kind || kind;
+  form.dataset.checked = reminder?.is_checked ? '1' : '0';
+  $('#form-eyebrow').textContent = reminder ? 'РЕДАКТИРОВАНИЕ' : form.dataset.kind === 'routine' ? 'НОВАЯ РУТИНА' : 'НОВОЕ ДЕЛО';
+  $('#add-title').textContent = form.dataset.kind === 'routine' ? 'Рутина' : 'Напоминание';
+  form.elements.title.value = reminder?.title || '';
+  form.elements.group.value = reminder?.group_name || '';
+  form.elements.intervalDays.value = reminder?.interval_days ?? 5;
+  form.elements.dueDate.value = reminder?.due_date || (!$('#list-view').hidden ? selectedDate : state.today);
+  form.elements.repeatMode.value = reminder?.repeat_mode || 'completion';
+  form.elements.reminderTime.value = reminder?.reminder_time || '';
+  form.elements.missedPolicy.value = reminder?.missed_policy || 'skip';
+  form.elements.steps.value = reminder?.steps.map(step => step.title).join('\n') || '';
+  for (const checkbox of form.querySelectorAll('input[name="weekday"]')) {
+    checkbox.checked = reminder?.weekdays.includes(Number(checkbox.value)) || false;
+    checkbox.disabled = Boolean(reminder?.is_checked);
+  }
+  for (const name of ['intervalDays', 'dueDate', 'repeatMode', 'missedPolicy', 'steps']) {
+    form.elements[name].disabled = Boolean(reminder?.is_checked);
+  }
+  $('#form-error').hidden = true;
+  updateFormFields();
+  dialog.showModal();
+  form.elements.title.focus();
+}
+
+$('#add-toggle').addEventListener('click', () => openForm());
+$('#add-routine').addEventListener('click', () => openForm(null, 'routine'));
+form.elements.repeatMode.addEventListener('change', updateFormFields);
+$('#add-close').addEventListener('click', () => dialog.close());
+form.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = form.querySelector('button[type=submit]');
+  button.disabled = true;
+  try {
+    const data = {
+      title: form.elements.title.value, group: form.elements.group.value,
+      intervalDays: Number(form.elements.intervalDays.value), dueDate: form.elements.dueDate.value,
+      kind: form.dataset.kind, repeatMode: form.elements.repeatMode.value,
+      weekdays: [...form.querySelectorAll('input[name="weekday"]:checked')].map(input => Number(input.value)),
+      reminderTime: form.elements.reminderTime.value,
+      missedPolicy: form.dataset.kind === 'routine' && form.elements.repeatMode.value !== 'completion' ? form.elements.missedPolicy.value : 'skip',
+      steps: form.dataset.kind === 'routine' ? form.elements.steps.value.split('\n').map(step => step.trim()).filter(Boolean) : [],
+    };
+    if (form.dataset.id) data.version = Number(form.dataset.version);
+    await api(form.dataset.id ? `/api/reminders/${form.dataset.id}` : '/api/reminders', {
+      method: form.dataset.id ? 'PUT' : 'POST', body: JSON.stringify(data),
+    });
+    form.reset();
+    dialog.close();
+    showError('');
+    await reload();
+  } catch (error) {
+    $('#form-error').textContent = error.message;
+    $('#form-error').hidden = false;
+  }
+  finally { button.disabled = false; }
+});
+function selectTab(name) {
+  document.querySelectorAll('[data-tab]').forEach(tab => {
+    const active = tab.dataset.tab === name;
+    tab.classList.toggle('active', active);
+    if (active) tab.setAttribute('aria-current', 'page');
+    else tab.removeAttribute('aria-current');
+  });
+  for (const view of ['list', 'calendar', 'history', 'routines', 'settings']) $(`#${view}-view`).hidden = name !== view;
+}
+document.querySelectorAll('[data-tab]').forEach(button => button.addEventListener('click', () => selectTab(button.dataset.tab)));
+$('#add-category').addEventListener('click', () => openCategory());
+$('#category-close').addEventListener('click', () => categoryDialog.close());
+categoryForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = categoryForm.querySelector('button[type=submit]');
+  button.disabled = true;
+  try {
+    const id = categoryForm.dataset.id;
+    await api(id ? `/api/categories/${id}` : '/api/categories', {
+      method: id ? 'PUT' : 'POST',
+      body: JSON.stringify({ name: categoryForm.elements.name.value, color: categoryForm.elements.color.value }),
+    });
+    categoryDialog.close();
+    showError('');
+    await reload();
+  } catch (error) {
+    $('#category-error').textContent = error.message;
+    $('#category-error').hidden = false;
+  } finally { button.disabled = false; }
+});
+const zones = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
+$('#time-zones').replaceChildren(...['UTC', ...zones].map(zone => {
+  const option = document.createElement('option');
+  option.value = zone;
+  return option;
+}));
+settingsForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = settingsForm.querySelector('button[type=submit]');
+  const message = $('#settings-message');
+  button.disabled = true;
+  message.hidden = true;
+  try {
+    const settings = await api('/api/settings', { method: 'PUT', body: JSON.stringify({
+      notifyTime: settingsForm.elements.notifyTime.value,
+      timeZone: settingsForm.elements.timeZone.value,
+    }) });
+    settingsForm.elements.notifyTime.value = settings.notifyTime;
+    settingsForm.elements.timeZone.value = settings.timeZone;
+    selectedDate = '';
+    month = '';
+    await reload();
+    message.textContent = 'Настройки сохранены';
+    message.classList.remove('error');
+  } catch (error) {
+    message.textContent = error.message;
+    message.classList.add('error');
+  } finally {
+    message.hidden = false;
+    button.disabled = false;
+  }
+});
+function shiftMonth(delta) {
+  const [year, monthNumber] = month.split('-').map(Number);
+  const date = new Date(Date.UTC(year, monthNumber - 1 + delta, 1));
+  month = date.toISOString().slice(0, 7);
+  selectedDate = `${month}-01`;
+  renderOverview();
+  renderList();
+  renderCalendar();
+}
+$('#previous-month').addEventListener('click', () => shiftMonth(-1));
+$('#next-month').addEventListener('click', () => shiftMonth(1));
+function shiftDay(delta) {
+  const date = new Date(`${selectedDate}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + delta);
+  selectedDate = date.toISOString().slice(0, 10);
+  month = selectedDate.slice(0, 7);
+  renderOverview();
+  renderList();
+  renderCalendar();
+}
+$('#previous-day').addEventListener('click', () => shiftDay(-1));
+$('#next-day').addEventListener('click', () => shiftDay(1));
+reload().catch(error => showError(error.message));

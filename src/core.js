@@ -1,0 +1,422 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+
+export class InputError extends Error {}
+
+export function localDate(now, timeZone) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(now);
+  const get = type => parts.find(part => part.type === type).value;
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+export function localTime(now, timeZone) {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).format(now);
+}
+
+export function addDays(date, days) {
+  const value = new Date(`${date}T00:00:00Z`);
+  value.setUTCDate(value.getUTCDate() + days);
+  return value.toISOString().slice(0, 10);
+}
+
+export function validDate(date) {
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const parsed = new Date(`${date}T00:00:00Z`);
+  return !Number.isNaN(parsed.valueOf()) && parsed.toISOString().slice(0, 10) === date;
+}
+
+export function verifyTelegramData(initData, token, now = Date.now()) {
+  const params = new URLSearchParams(initData);
+  const hashes = params.getAll('hash');
+  if (hashes.length !== 1 || !/^[a-f0-9]{64}$/.test(hashes[0])) throw new Error('Invalid authentication');
+  params.delete('hash');
+  const pairs = [...params.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const check = pairs.map(([key, value]) => `${key}=${value}`).join('\n');
+  const secret = createHmac('sha256', 'WebAppData').update(token).digest();
+  const expected = createHmac('sha256', secret).update(check).digest();
+  if (!timingSafeEqual(expected, Buffer.from(hashes[0], 'hex'))) throw new Error('Invalid authentication');
+  const authDate = Number(params.get('auth_date'));
+  if (!Number.isInteger(authDate) || authDate > now / 1000 + 60 || now / 1000 - authDate > 86400) {
+    throw new Error('Expired authentication');
+  }
+  const user = JSON.parse(params.get('user'));
+  if (!Number.isSafeInteger(user?.id) || user.id <= 0) throw new Error('Invalid user');
+  return user.id;
+}
+
+export function openDatabase(path) {
+  const db = new DatabaseSync(path);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE IF NOT EXISTS reminders (
+      id INTEGER PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      group_name TEXT NOT NULL DEFAULT '',
+      interval_days INTEGER NOT NULL,
+      due_date TEXT NOT NULL,
+      notified_date TEXT,
+      is_checked INTEGER NOT NULL DEFAULT 0,
+      previous_due_date TEXT,
+      previous_notified_date TEXT,
+      last_completion_id INTEGER,
+      version INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS reminders_user ON reminders(user_id);
+    CREATE TABLE IF NOT EXISTS completions (
+      id INTEGER PRIMARY KEY,
+      reminder_id INTEGER NOT NULL REFERENCES reminders(id) ON DELETE CASCADE,
+      completed_date TEXT NOT NULL,
+      scheduled_date TEXT
+    );
+    CREATE TABLE IF NOT EXISTS user_settings (
+      user_id INTEGER PRIMARY KEY,
+      notify_time TEXT NOT NULL,
+      time_zone TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS categories (
+      id INTEGER PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      color TEXT NOT NULL DEFAULT '#8e6eeb',
+      UNIQUE(user_id, name)
+    );
+    CREATE TABLE IF NOT EXISTS routine_steps (
+      id INTEGER PRIMARY KEY,
+      reminder_id INTEGER NOT NULL REFERENCES reminders(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      is_checked INTEGER NOT NULL DEFAULT 0,
+      position INTEGER NOT NULL DEFAULT 0
+    );
+  `);
+  const columns = new Set(db.prepare('PRAGMA table_info(reminders)').all().map(column => column.name));
+  for (const [name, definition] of [
+    ['is_checked', 'INTEGER NOT NULL DEFAULT 0'],
+    ['previous_due_date', 'TEXT'],
+    ['previous_notified_date', 'TEXT'],
+    ['last_completion_id', 'INTEGER'],
+    ['version', 'INTEGER NOT NULL DEFAULT 0'],
+    ['kind', "TEXT NOT NULL DEFAULT 'task'"],
+    ['repeat_mode', "TEXT NOT NULL DEFAULT 'completion'"],
+    ['weekdays', "TEXT NOT NULL DEFAULT '[]'"],
+    ['reminder_time', 'TEXT'],
+    ['missed_policy', "TEXT NOT NULL DEFAULT 'skip'"],
+    ['last_completed_step_id', 'INTEGER'],
+  ]) {
+    if (!columns.has(name)) db.exec(`ALTER TABLE reminders ADD COLUMN ${name} ${definition}`);
+  }
+  if (!db.prepare('PRAGMA table_info(routine_steps)').all().some(column => column.name === 'position')) {
+    db.exec('ALTER TABLE routine_steps ADD COLUMN position INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!db.prepare('PRAGMA table_info(completions)').all().some(column => column.name === 'scheduled_date')) {
+    db.exec('ALTER TABLE completions ADD COLUMN scheduled_date TEXT');
+  }
+  db.exec(`INSERT OR IGNORE INTO categories (user_id, name)
+    SELECT DISTINCT user_id, group_name FROM reminders WHERE group_name != ''`);
+  return db;
+}
+
+export function getSettings(db, userId, defaults) {
+  const row = db.prepare('SELECT notify_time, time_zone FROM user_settings WHERE user_id = ?').get(userId);
+  return row ? { notifyTime: row.notify_time, timeZone: row.time_zone } : { ...defaults };
+}
+
+export function saveSettings(db, userId, input) {
+  if (!input || typeof input !== 'object' ||
+      typeof input.notifyTime !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(input.notifyTime) ||
+      typeof input.timeZone !== 'string' || !input.timeZone.trim() || input.timeZone.length > 100) {
+    throw new InputError('Укажите время и часовой пояс');
+  }
+  const timeZone = input.timeZone.trim();
+  try {
+    new Intl.DateTimeFormat('en', { timeZone });
+  } catch (error) {
+    if (error instanceof RangeError) throw new InputError('Неизвестный часовой пояс');
+    throw error;
+  }
+  db.prepare(`INSERT INTO user_settings (user_id, notify_time, time_zone) VALUES (?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET notify_time = excluded.notify_time, time_zone = excluded.time_zone`)
+    .run(userId, input.notifyTime, timeZone);
+}
+
+export function scheduledNotification(reminder, now, defaults, times = new Map()) {
+  const timeZone = reminder.time_zone ?? defaults.timeZone;
+  if (!times.has(timeZone)) times.set(timeZone, { today: localDate(now, timeZone), time: localTime(now, timeZone) });
+  const { today, time } = times.get(timeZone);
+  if (time < (reminder.reminder_time ?? reminder.notify_time ?? defaults.notifyTime) ||
+      reminder.due_date > today || reminder.notified_date === today) return null;
+  return { ...reminder, today };
+}
+
+export function dueNotifications(db, now, defaults) {
+  const reminders = db.prepare(`SELECT r.*, s.notify_time, s.time_zone FROM reminders r
+    LEFT JOIN user_settings s ON s.user_id = r.user_id`).all();
+  const times = new Map();
+  return reminders.map(reminder => scheduledNotification(reminder, now, defaults, times)).filter(Boolean);
+}
+
+function validateReminder(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new InputError('Проверьте данные напоминания');
+  const title = typeof input.title === 'string' ? input.title.trim() : '';
+  const group = typeof input.group === 'string' ? input.group.trim() : '';
+  const kind = input.kind ?? 'task';
+  const repeatMode = input.repeatMode ?? 'completion';
+  const missedPolicy = input.missedPolicy ?? 'skip';
+  const weekdays = input.weekdays ?? [];
+  const reminderTime = input.reminderTime === '' || input.reminderTime == null ? null : input.reminderTime;
+  if (!title || title.length > 120 || group.length > 60 ||
+      !Number.isInteger(input.intervalDays) || input.intervalDays < 1 || input.intervalDays > 3650 ||
+      !validDate(input.dueDate) || !['task', 'routine'].includes(kind) ||
+      !['completion', 'daily', 'weekly', 'weekdays'].includes(repeatMode) ||
+      !['skip', 'queue'].includes(missedPolicy) || (kind === 'task' && missedPolicy !== 'skip') ||
+      !Array.isArray(weekdays) || weekdays.some(day => !Number.isInteger(day) || day < 0 || day > 6) ||
+      new Set(weekdays).size !== weekdays.length || (repeatMode === 'weekdays' && !weekdays.length) ||
+      (reminderTime !== null && (typeof reminderTime !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(reminderTime)))) {
+    throw new InputError('Проверьте название, расписание, дату и время');
+  }
+  const steps = input.steps ?? [];
+  if (kind === 'routine' && (!Array.isArray(steps) || steps.length < 1 || steps.length > 30 ||
+      steps.some(step => typeof step !== 'string' || !step.trim() || step.trim().length > 120) ||
+      new Set(steps.map(step => step.trim())).size !== steps.length)) {
+    throw new InputError('Добавьте от 1 до 30 неповторяющихся шагов');
+  }
+  return { title, group, kind, repeatMode, missedPolicy, weekdays: JSON.stringify([...weekdays].sort((a, b) => a - b)),
+    reminderTime, intervalDays: input.intervalDays, dueDate: input.dueDate,
+    steps: kind === 'routine' ? steps.map(step => step.trim()) : [] };
+}
+
+function ensureCategory(db, userId, group) {
+  if (group) db.prepare('INSERT OR IGNORE INTO categories (user_id, name) VALUES (?, ?)').run(userId, group);
+}
+
+function saveSteps(db, reminderId, steps) {
+  const existing = db.prepare('SELECT id, title FROM routine_steps WHERE reminder_id = ?').all(reminderId);
+  const byTitle = new Map(existing.map(step => [step.title, step.id]));
+  for (const step of existing) {
+    if (!steps.includes(step.title)) db.prepare('DELETE FROM routine_steps WHERE id = ?').run(step.id);
+  }
+  for (const [position, title] of steps.entries()) {
+    if (byTitle.has(title)) db.prepare('UPDATE routine_steps SET position = ? WHERE id = ?').run(position, byTitle.get(title));
+    else db.prepare('INSERT INTO routine_steps (reminder_id, title, position) VALUES (?, ?, ?)').run(reminderId, title, position);
+  }
+}
+
+export function createReminder(db, userId, input) {
+  const item = validateReminder(input);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    ensureCategory(db, userId, item.group);
+    const result = db.prepare(`INSERT INTO reminders
+      (user_id, title, group_name, interval_days, due_date, kind, repeat_mode, weekdays, reminder_time, missed_policy)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(userId, item.title, item.group, item.intervalDays, item.dueDate, item.kind, item.repeatMode,
+        item.weekdays, item.reminderTime, item.missedPolicy);
+    const id = Number(result.lastInsertRowid);
+    if (item.kind === 'routine') saveSteps(db, id, item.steps);
+    db.exec('COMMIT');
+    return id;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+export function editReminder(db, userId, id, input) {
+  const item = validateReminder(input);
+  if (!Number.isSafeInteger(input.version) || input.version < 0) throw new InputError('Некорректная версия напоминания');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const current = db.prepare('SELECT * FROM reminders WHERE id = ? AND user_id = ?').get(id, userId);
+    if (!current) throw new InputError('Напоминание не найдено');
+    if (current.version !== input.version) throw new InputError('Напоминание уже изменилось. Обновите список');
+    if (current.kind !== item.kind) throw new InputError('Нельзя изменить тип напоминания');
+    const currentSteps = current.kind === 'routine'
+      ? db.prepare('SELECT title FROM routine_steps WHERE reminder_id = ? ORDER BY position, id').all(id).map(step => step.title)
+      : [];
+    if (current.is_checked && (current.due_date !== item.dueDate || current.interval_days !== item.intervalDays ||
+        current.repeat_mode !== item.repeatMode || current.weekdays !== item.weekdays ||
+        current.missed_policy !== item.missedPolicy || JSON.stringify(currentSteps) !== JSON.stringify(item.steps))) {
+      throw new InputError('Чтобы изменить расписание или шаги, сначала снимите галочку');
+    }
+    if (current.kind === 'routine' && !current.is_checked) {
+      const completedSteps = new Set(db.prepare('SELECT title FROM routine_steps WHERE reminder_id = ? AND is_checked = 1').all(id).map(step => step.title));
+      if (item.steps.every(step => completedSteps.has(step))) {
+        throw new InputError('Сначала снимите отметку с одного из оставшихся шагов');
+      }
+    }
+    ensureCategory(db, userId, item.group);
+    db.prepare(`UPDATE reminders SET title = ?, group_name = ?, interval_days = ?, due_date = ?, repeat_mode = ?,
+      weekdays = ?, reminder_time = ?, missed_policy = ?, version = version + 1 WHERE id = ?`)
+      .run(item.title, item.group, item.intervalDays, item.dueDate, item.repeatMode, item.weekdays,
+        item.reminderTime, item.missedPolicy, id);
+    if (item.kind === 'routine' && !current.is_checked) saveSteps(db, id, item.steps);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+export function saveCategory(db, userId, input, id = null) {
+  const name = typeof input?.name === 'string' ? input.name.trim() : '';
+  const color = input?.color;
+  if (!name || name.length > 60 || typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color)) {
+    throw new InputError('Укажите название и цвет категории');
+  }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const old = id === null ? null : db.prepare('SELECT * FROM categories WHERE id = ? AND user_id = ?').get(id, userId);
+    if (id !== null && !old) throw new InputError('Категория не найдена');
+    const duplicate = db.prepare('SELECT id FROM categories WHERE user_id = ? AND name = ?').get(userId, name);
+    if (duplicate && duplicate.id !== id) throw new InputError('Такая категория уже существует');
+    if (old) {
+      db.prepare('UPDATE categories SET name = ?, color = ? WHERE id = ?').run(name, color, id);
+      if (old.name !== name) db.prepare('UPDATE reminders SET group_name = ?, version = version + 1 WHERE user_id = ? AND group_name = ?').run(name, userId, old.name);
+    } else {
+      db.prepare('INSERT INTO categories (user_id, name, color) VALUES (?, ?, ?)').run(userId, name, color);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function nextDue(reminder, today) {
+  if (reminder.repeat_mode === 'completion') return addDays(today, reminder.interval_days);
+  const base = reminder.missed_policy === 'queue' || reminder.due_date > today ? reminder.due_date : today;
+  if (reminder.repeat_mode === 'daily') return addDays(base, 1);
+  if (reminder.repeat_mode === 'weekly') {
+    const delta = (new Date(`${reminder.due_date}T00:00:00Z`).getUTCDay() - new Date(`${base}T00:00:00Z`).getUTCDay() + 7) % 7;
+    return addDays(base, delta || 7);
+  }
+  const weekdays = JSON.parse(reminder.weekdays);
+  for (let offset = 1; offset <= 7; offset++) {
+    const day = addDays(base, offset);
+    if (weekdays.includes(new Date(`${day}T00:00:00Z`).getUTCDay())) return day;
+  }
+  throw new Error('No scheduled weekdays');
+}
+
+export function completeReminder(db, userId, id, expectedDueDate, today, expectedVersion, startNextCycle = false) {
+  if (typeof startNextCycle !== 'boolean') throw new InputError('Некорректное состояние напоминания');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const reminder = db.prepare('SELECT * FROM reminders WHERE id = ? AND user_id = ?').get(id, userId);
+    if (!reminder) throw new InputError('Напоминание не найдено');
+    if (reminder.due_date !== expectedDueDate || reminder.version !== expectedVersion) throw new InputError('Напоминание уже изменилось. Обновите список');
+    if (Boolean(reminder.is_checked) !== startNextCycle) {
+      throw new InputError(startNextCycle ? 'Напоминание уже изменилось. Обновите список' : 'Напоминание уже выполнено. Обновите список');
+    }
+    if (reminder.kind === 'routine') throw new InputError('Отметьте все шаги рутины');
+    const completion = db.prepare('INSERT INTO completions (reminder_id, completed_date, scheduled_date) VALUES (?, ?, ?)')
+      .run(id, today, reminder.due_date);
+    const dueDate = nextDue(reminder, today);
+    db.prepare(`UPDATE reminders SET due_date = ?, notified_date = NULL, is_checked = 1,
+      previous_due_date = ?, previous_notified_date = ?, last_completion_id = ?, version = version + 1 WHERE id = ?`)
+      .run(dueDate, reminder.due_date, reminder.notified_date, Number(completion.lastInsertRowid), id);
+    db.exec('COMMIT');
+    return dueDate;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+export function uncheckReminder(db, userId, id, expectedDueDate, today, expectedVersion) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const reminder = db.prepare('SELECT * FROM reminders WHERE id = ? AND user_id = ?').get(id, userId);
+    if (!reminder) throw new InputError('Напоминание не найдено');
+    if (reminder.due_date !== expectedDueDate || reminder.version !== expectedVersion || !reminder.is_checked) {
+      throw new InputError('Напоминание уже изменилось. Обновите список');
+    }
+    let dueDate = reminder.due_date;
+    let notifiedDate = reminder.notified_date;
+    if (today < reminder.due_date) {
+      if (!reminder.previous_due_date || !reminder.last_completion_id) throw new Error('Missing completion history for undo');
+      const deleted = db.prepare('DELETE FROM completions WHERE id = ? AND reminder_id = ?')
+        .run(reminder.last_completion_id, id);
+      if (deleted.changes !== 1) throw new Error('Completion history not found for undo');
+      dueDate = reminder.previous_due_date;
+      notifiedDate = reminder.previous_notified_date;
+    }
+    if (reminder.kind === 'routine') {
+      if (today < reminder.due_date) {
+        const result = db.prepare('UPDATE routine_steps SET is_checked = 0 WHERE id = ? AND reminder_id = ?')
+          .run(reminder.last_completed_step_id, id);
+        if (result.changes !== 1) throw new Error('Completed routine step not found for undo');
+      } else {
+        db.prepare('UPDATE routine_steps SET is_checked = 0 WHERE reminder_id = ?').run(id);
+      }
+    }
+    db.prepare(`UPDATE reminders SET due_date = ?, notified_date = ?, is_checked = 0,
+      previous_due_date = NULL, previous_notified_date = NULL, last_completion_id = NULL,
+      last_completed_step_id = NULL, version = version + 1 WHERE id = ?`).run(dueDate, notifiedDate, id);
+    db.exec('COMMIT');
+    return dueDate;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+export function resetDueRoutines(db, userId, today) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`UPDATE routine_steps SET is_checked = 0 WHERE reminder_id IN
+      (SELECT id FROM reminders WHERE user_id = ? AND kind = 'routine' AND is_checked = 1 AND due_date <= ?)`)
+      .run(userId, today);
+    db.prepare(`UPDATE reminders SET is_checked = 0, previous_due_date = NULL, previous_notified_date = NULL,
+      last_completion_id = NULL, last_completed_step_id = NULL, version = version + 1
+      WHERE user_id = ? AND kind = 'routine' AND is_checked = 1 AND due_date <= ?`).run(userId, today);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+export function toggleRoutineStep(db, userId, id, stepId, checked, expectedVersion, today, startNextCycle = false, expectedDueDate = null) {
+  if (typeof checked !== 'boolean' || typeof startNextCycle !== 'boolean' ||
+      !Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
+    throw new InputError('Некорректное состояние шага');
+  }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const reminder = db.prepare("SELECT * FROM reminders WHERE id = ? AND user_id = ? AND kind = 'routine'").get(id, userId);
+    if (!reminder) throw new InputError('Рутина не найдена');
+    if (reminder.version !== expectedVersion || Boolean(reminder.is_checked) !== startNextCycle ||
+        (startNextCycle && (!checked || reminder.due_date !== expectedDueDate))) {
+      throw new InputError('Рутина уже изменилась. Обновите список');
+    }
+    const step = db.prepare('SELECT * FROM routine_steps WHERE id = ? AND reminder_id = ?').get(stepId, id);
+    if (!step) throw new InputError('Шаг не найден');
+    if (startNextCycle) {
+      db.prepare('UPDATE routine_steps SET is_checked = 0 WHERE reminder_id = ?').run(id);
+      db.prepare(`UPDATE reminders SET is_checked = 0, previous_due_date = NULL, previous_notified_date = NULL,
+        last_completion_id = NULL, last_completed_step_id = NULL WHERE id = ?`).run(id);
+    } else if (Boolean(step.is_checked) === checked) throw new InputError('Шаг уже изменился. Обновите список');
+    db.prepare('UPDATE routine_steps SET is_checked = ? WHERE id = ?').run(Number(checked), stepId);
+    const remaining = db.prepare('SELECT COUNT(*) AS count FROM routine_steps WHERE reminder_id = ? AND is_checked = 0').get(id).count;
+    if (remaining === 0) {
+      const completion = db.prepare('INSERT INTO completions (reminder_id, completed_date, scheduled_date) VALUES (?, ?, ?)')
+        .run(id, today, reminder.due_date);
+      db.prepare(`UPDATE reminders SET due_date = ?, notified_date = NULL, is_checked = 1,
+        previous_due_date = ?, previous_notified_date = ?, last_completion_id = ?, last_completed_step_id = ?,
+        version = version + 1 WHERE id = ?`)
+        .run(nextDue(reminder, today), reminder.due_date, reminder.notified_date, Number(completion.lastInsertRowid), stepId, id);
+    } else {
+      db.prepare('UPDATE reminders SET version = version + 1 WHERE id = ?').run(id);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}

@@ -1,0 +1,270 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { addDays, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, openDatabase, resetDueRoutines, saveCategory, saveSettings, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from '../src/core.js';
+
+test('completion restarts the interval from the actual local completion date', () => {
+  const db = openDatabase(':memory:');
+  const id = createReminder(db, 101, { title: 'Поменять пелёнку', group: 'Дом', intervalDays: 5, dueDate: '2026-01-05' });
+  assert.equal(completeReminder(db, 101, id, '2026-01-05', '2026-01-07', 0), '2026-01-12');
+  assert.equal(db.prepare('SELECT due_date FROM reminders WHERE id = ?').get(id).due_date, '2026-01-12');
+  assert.equal(db.prepare('SELECT completed_date FROM completions WHERE reminder_id = ?').get(id).completed_date, '2026-01-07');
+  assert.throws(() => completeReminder(db, 101, id, '2026-01-05', '2026-01-07', 0), /уже изменилось/);
+  assert.throws(() => completeReminder(db, 101, id, '2026-01-12', '2026-01-07', 1), /уже выполнено/);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM completions').get().count, 1);
+  db.close();
+});
+
+test('completion can be early, and another user cannot complete it', () => {
+  const db = openDatabase(':memory:');
+  const id = createReminder(db, 1, { title: 'Дело', intervalDays: 5, dueDate: '2026-03-10' });
+  assert.throws(() => completeReminder(db, 2, id, '2026-03-10', '2026-03-07', 0), /не найдено/);
+  assert.equal(completeReminder(db, 1, id, '2026-03-10', '2026-03-07', 0), '2026-03-12');
+  db.close();
+});
+
+test('a subsequent task cycle can be completed early without deleting the previous completion', () => {
+  const db = openDatabase(':memory:');
+  const id = createReminder(db, 1, { title: 'Дело', intervalDays: 1, dueDate: '2026-01-05' });
+  completeReminder(db, 1, id, '2026-01-05', '2026-01-05', 0);
+  assert.throws(() => completeReminder(db, 1, id, '2026-01-06', '2026-01-05', 0, true), /уже изменилось/);
+  completeReminder(db, 1, id, '2026-01-06', '2026-01-05', 1, true);
+  assert.deepEqual(db.prepare('SELECT scheduled_date FROM completions ORDER BY id').all().map(row => row.scheduled_date),
+    ['2026-01-05', '2026-01-06']);
+  uncheckReminder(db, 1, id, '2026-01-06', '2026-01-05', 2);
+  assert.deepEqual(db.prepare('SELECT scheduled_date FROM completions').all().map(row => row.scheduled_date), ['2026-01-05']);
+  db.close();
+});
+
+test('unchecking before next due undoes completion and restores notification state', () => {
+  const db = openDatabase(':memory:');
+  const id = createReminder(db, 1, { title: 'Дело', intervalDays: 5, dueDate: '2026-01-05' });
+  db.prepare('UPDATE reminders SET notified_date = ? WHERE id = ?').run('2026-01-07', id);
+  completeReminder(db, 1, id, '2026-01-05', '2026-01-07', 0);
+  assert.throws(() => uncheckReminder(db, 2, id, '2026-01-12', '2026-01-07', 1), /не найдено/);
+  assert.equal(uncheckReminder(db, 1, id, '2026-01-12', '2026-01-07', 1), '2026-01-05');
+  const reminder = db.prepare('SELECT * FROM reminders WHERE id = ?').get(id);
+  assert.equal(reminder.is_checked, 0);
+  assert.equal(reminder.notified_date, '2026-01-07');
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM completions').get().count, 0);
+  assert.throws(() => uncheckReminder(db, 1, id, '2026-01-12', '2026-01-07', 1), /уже изменилось/);
+  db.close();
+});
+
+test('unchecking on or after the next due starts a new cycle and preserves history', () => {
+  for (const today of ['2026-01-12', '2026-01-14']) {
+    const db = openDatabase(':memory:');
+    const id = createReminder(db, 1, { title: 'Дело', intervalDays: 5, dueDate: '2026-01-05' });
+    completeReminder(db, 1, id, '2026-01-05', '2026-01-07', 0);
+    db.prepare('UPDATE reminders SET notified_date = ? WHERE id = ?').run(today, id);
+    assert.equal(uncheckReminder(db, 1, id, '2026-01-12', today, 1), '2026-01-12');
+    assert.equal(db.prepare('SELECT notified_date FROM reminders WHERE id = ?').get(id).notified_date, today);
+    assert.equal(completeReminder(db, 1, id, '2026-01-12', today, 2), addDays(today, 5));
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM completions').get().count, 2);
+    db.close();
+  }
+});
+
+test('stale requests cannot change a newly toggled reminder even if the due date is unchanged', () => {
+  const db = openDatabase(':memory:');
+  const id = createReminder(db, 1, { title: 'Дело', intervalDays: 5, dueDate: '2026-01-12' });
+  completeReminder(db, 1, id, '2026-01-12', '2026-01-07', 0);
+  uncheckReminder(db, 1, id, '2026-01-12', '2026-01-07', 1);
+  assert.throws(() => completeReminder(db, 1, id, '2026-01-12', '2026-01-07', 0), /уже изменилось/);
+  assert.equal(completeReminder(db, 1, id, '2026-01-12', '2026-01-07', 2), '2026-01-12');
+  assert.throws(() => uncheckReminder(db, 1, id, '2026-01-12', '2026-01-07', 1), /уже изменилось/);
+  db.close();
+});
+
+test('existing databases migrate without deleting reminder history', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'reminder-migration-test-'));
+  try {
+    const path = join(dir, 'old.sqlite');
+    const old = new DatabaseSync(path);
+    old.exec(`CREATE TABLE reminders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL,
+      group_name TEXT NOT NULL DEFAULT '', interval_days INTEGER NOT NULL, due_date TEXT NOT NULL, notified_date TEXT);
+      CREATE TABLE completions (id INTEGER PRIMARY KEY, reminder_id INTEGER NOT NULL REFERENCES reminders(id) ON DELETE CASCADE,
+      completed_date TEXT NOT NULL);
+      INSERT INTO reminders VALUES (1, 1, 'Дело', 'Дом', 5, '2026-01-12', NULL);
+      INSERT INTO completions VALUES (1, 1, '2026-01-07');`);
+    old.close();
+    const db = openDatabase(path);
+    assert.equal(db.prepare('SELECT is_checked FROM reminders').get().is_checked, 0);
+    assert.deepEqual({ ...db.prepare('SELECT completed_date, scheduled_date FROM completions').get() },
+      { completed_date: '2026-01-07', scheduled_date: null });
+    assert.equal(db.prepare('SELECT name FROM categories WHERE user_id = 1').get().name, 'Дом');
+    db.close();
+    const reopened = openDatabase(path);
+    assert.equal(reopened.prepare('SELECT COUNT(*) AS count FROM completions').get().count, 1);
+    reopened.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('dates account for local day, month and leap year boundaries', () => {
+  assert.equal(localDate(new Date('2026-01-06T22:00:00Z'), 'Europe/Moscow'), '2026-01-07');
+  assert.equal(addDays('2028-02-28', 2), '2028-03-01');
+  assert.equal(validDate('2026-02-29'), false);
+  assert.equal(validDate('2028-02-29'), true);
+});
+
+test('notification schedules use each user’s time zone, including a daylight-saving transition', () => {
+  const db = openDatabase(':memory:');
+  const defaults = { notifyTime: '09:00', timeZone: 'Europe/Moscow' };
+  createReminder(db, 1, { title: 'Нью-Йорк', intervalDays: 5, dueDate: '2026-03-08' });
+  createReminder(db, 2, { title: 'Москва', intervalDays: 5, dueDate: '2026-03-08' });
+  createReminder(db, 3, { title: 'Завтра', intervalDays: 5, dueDate: '2026-03-09' });
+  saveSettings(db, 1, { notifyTime: '02:30', timeZone: 'America/New_York' });
+  saveSettings(db, 2, { notifyTime: '10:00', timeZone: 'Europe/Moscow' });
+  assert.deepEqual(dueNotifications(db, new Date('2026-03-08T06:59:00Z'), defaults), []);
+  const due = dueNotifications(db, new Date('2026-03-08T07:00:00Z'), defaults);
+  assert.deepEqual(due.map(reminder => reminder.user_id), [1, 2]);
+  db.prepare('UPDATE reminders SET notified_date = ? WHERE user_id = ?').run('2026-03-08', 1);
+  assert.deepEqual(dueNotifications(db, new Date('2026-03-08T08:00:00Z'), defaults).map(r => r.user_id), [2]);
+  assert.deepEqual(getSettings(db, 3, defaults), defaults);
+  db.close();
+});
+
+test('settings validate time and time zone without changing other users', () => {
+  const db = openDatabase(':memory:');
+  const defaults = { notifyTime: '09:00', timeZone: 'Europe/Moscow' };
+  saveSettings(db, 1, { notifyTime: '19:30', timeZone: 'Asia/Tokyo' });
+  for (const input of [{ notifyTime: '24:00', timeZone: 'UTC' }, { notifyTime: '09:00', timeZone: 'not/a-zone' }]) {
+    assert.throws(() => saveSettings(db, 1, input));
+  }
+  assert.deepEqual(getSettings(db, 1, defaults), { notifyTime: '19:30', timeZone: 'Asia/Tokyo' });
+  assert.deepEqual(getSettings(db, 2, defaults), defaults);
+  db.close();
+});
+
+test('notification due dates use the user’s calendar day, not the server day', () => {
+  const db = openDatabase(':memory:');
+  const defaults = { notifyTime: '00:00', timeZone: 'UTC' };
+  createReminder(db, 1, { title: 'Токио', intervalDays: 5, dueDate: '2026-03-09' });
+  createReminder(db, 2, { title: 'UTC', intervalDays: 5, dueDate: '2026-03-09' });
+  saveSettings(db, 1, { notifyTime: '08:00', timeZone: 'Asia/Tokyo' });
+  const due = dueNotifications(db, new Date('2026-03-08T23:30:00Z'), defaults);
+  assert.deepEqual(due.map(reminder => [reminder.user_id, reminder.today]), [[1, '2026-03-09']]);
+  db.close();
+});
+
+test('fixed repeat modes preserve cadence after late and early completion', () => {
+  const db = openDatabase(':memory:');
+  const daily = createReminder(db, 1, { title: 'День', intervalDays: 5, dueDate: '2026-01-05', repeatMode: 'daily' });
+  const weekly = createReminder(db, 1, { title: 'Неделя', intervalDays: 5, dueDate: '2026-01-05', repeatMode: 'weekly' });
+  const selected = createReminder(db, 1, { title: 'Дни', intervalDays: 5, dueDate: '2026-01-05', repeatMode: 'weekdays', weekdays: [1, 4] });
+  assert.equal(completeReminder(db, 1, daily, '2026-01-05', '2026-01-07', 0), '2026-01-08');
+  assert.equal(completeReminder(db, 1, weekly, '2026-01-05', '2026-01-07', 0), '2026-01-12');
+  assert.equal(completeReminder(db, 1, selected, '2026-01-05', '2026-01-07', 0), '2026-01-08');
+  const early = createReminder(db, 1, { title: 'Рано', intervalDays: 1, dueDate: '2026-01-10', repeatMode: 'daily' });
+  assert.equal(completeReminder(db, 1, early, '2026-01-10', '2026-01-07', 0), '2026-01-11');
+  db.close();
+});
+
+test('routines finish only after all steps and reset on next due while preserving history', () => {
+  const db = openDatabase(':memory:');
+  const id = createReminder(db, 1, { title: 'Рутина', kind: 'routine', steps: ['Вода', 'Разминка'],
+    intervalDays: 5, dueDate: '2026-01-05', repeatMode: 'daily', missedPolicy: 'skip' });
+  const steps = db.prepare('SELECT * FROM routine_steps WHERE reminder_id = ? ORDER BY id').all(id);
+  assert.throws(() => toggleRoutineStep(db, 2, id, steps[0].id, true, 0, '2026-01-07'), /не найдена/);
+  toggleRoutineStep(db, 1, id, steps[0].id, true, 0, '2026-01-07');
+  assert.equal(db.prepare('SELECT count(*) AS count FROM completions').get().count, 0);
+  toggleRoutineStep(db, 1, id, steps[1].id, true, 1, '2026-01-07');
+  assert.equal(db.prepare('SELECT due_date FROM reminders WHERE id = ?').get(id).due_date, '2026-01-08');
+  resetDueRoutines(db, 1, '2026-01-07');
+  assert.equal(db.prepare('SELECT is_checked FROM reminders WHERE id = ?').get(id).is_checked, 1);
+  resetDueRoutines(db, 1, '2026-01-08');
+  assert.equal(db.prepare('SELECT SUM(is_checked) AS count FROM routine_steps WHERE reminder_id = ?').get(id).count, 0);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM completions').get().count, 1);
+  db.close();
+});
+
+test('starting the next routine cycle early preserves history and checks only the new step', () => {
+  const db = openDatabase(':memory:');
+  const id = createReminder(db, 1, { title: 'Рутина', kind: 'routine', steps: ['Вода', 'Разминка'],
+    intervalDays: 1, dueDate: '2026-01-05' });
+  const steps = db.prepare('SELECT id FROM routine_steps WHERE reminder_id = ? ORDER BY position').all(id);
+  toggleRoutineStep(db, 1, id, steps[0].id, true, 0, '2026-01-05');
+  toggleRoutineStep(db, 1, id, steps[1].id, true, 1, '2026-01-05');
+  assert.throws(() => toggleRoutineStep(db, 1, id, steps[0].id, true, 2, '2026-01-05', true, '2026-01-07'), /уже изменилась/);
+  assert.deepEqual(db.prepare('SELECT is_checked FROM routine_steps ORDER BY position').all().map(row => row.is_checked), [1, 1]);
+  toggleRoutineStep(db, 1, id, steps[0].id, true, 2, '2026-01-05', true, '2026-01-06');
+  assert.deepEqual(db.prepare('SELECT is_checked FROM routine_steps ORDER BY position').all().map(row => row.is_checked), [1, 0]);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM completions').get().count, 1);
+  toggleRoutineStep(db, 1, id, steps[1].id, true, 3, '2026-01-05');
+  assert.deepEqual(db.prepare('SELECT scheduled_date FROM completions ORDER BY id').all().map(row => row.scheduled_date),
+    ['2026-01-05', '2026-01-06']);
+  db.close();
+});
+
+test('routine backlog policy advances by one missed occurrence or skips to the next scheduled date', () => {
+  const db = openDatabase(':memory:');
+  for (const [policy, expected] of [['queue', '2026-01-06'], ['skip', '2026-01-08']]) {
+    const id = createReminder(db, 1, { title: policy, kind: 'routine', steps: ['Шаг'], intervalDays: 1,
+      dueDate: '2026-01-05', repeatMode: 'daily', missedPolicy: policy });
+    const step = db.prepare('SELECT id FROM routine_steps WHERE reminder_id = ?').get(id);
+    toggleRoutineStep(db, 1, id, step.id, true, 0, '2026-01-07');
+    assert.equal(db.prepare('SELECT due_date FROM reminders WHERE id = ?').get(id).due_date, expected);
+    assert.deepEqual({ ...db.prepare('SELECT completed_date, scheduled_date FROM completions WHERE reminder_id = ?').get(id) },
+      { completed_date: '2026-01-07', scheduled_date: '2026-01-05' });
+  }
+  db.close();
+});
+
+test('categories and edits stay user-scoped and preserve existing progress', () => {
+  const db = openDatabase(':memory:');
+  const input = { title: 'Рутина', group: 'Дом', kind: 'routine', steps: ['Вода', 'Зарядка'], intervalDays: 5, dueDate: '2026-01-05' };
+  const id = createReminder(db, 1, input);
+  const category = db.prepare('SELECT id FROM categories WHERE user_id = 1 AND name = ?').get('Дом');
+  assert.throws(() => saveCategory(db, 2, { name: 'Чужая', color: '#123456' }, category.id), /не найдена/);
+  saveCategory(db, 1, { name: 'Домашнее', color: '#123456' }, category.id);
+  assert.equal(db.prepare('SELECT group_name FROM reminders WHERE id = ?').get(id).group_name, 'Домашнее');
+  const step = db.prepare('SELECT id FROM routine_steps WHERE reminder_id = ? ORDER BY id').get(id);
+  toggleRoutineStep(db, 1, id, step.id, true, 1, '2026-01-04');
+  assert.throws(() => editReminder(db, 2, id, { ...input, version: 2 }), /не найдено/);
+  assert.throws(() => editReminder(db, 1, id, { ...input, group: 'Домашнее', steps: ['Вода'], version: 2 }), /снимите отметку/);
+  editReminder(db, 1, id, { ...input, title: 'Утро', group: 'Домашнее', steps: ['Вода', 'Зарядка', 'Завтрак'], version: 2 });
+  assert.equal(db.prepare('SELECT is_checked FROM routine_steps WHERE id = ?').get(step.id).is_checked, 1);
+  db.close();
+});
+
+test('per-reminder notification time overrides the user default', () => {
+  const db = openDatabase(':memory:');
+  createReminder(db, 1, { title: 'Позже', intervalDays: 5, dueDate: '2026-01-01', reminderTime: '18:00' });
+  createReminder(db, 1, { title: 'По умолчанию', intervalDays: 5, dueDate: '2026-01-01' });
+  const defaults = { notifyTime: '09:00', timeZone: 'UTC' };
+  assert.deepEqual(dueNotifications(db, new Date('2026-01-01T10:00:00Z'), defaults).map(r => r.title), ['По умолчанию']);
+  assert.deepEqual(dueNotifications(db, new Date('2026-01-01T18:00:00Z'), defaults).map(r => r.title), ['Позже', 'По умолчанию']);
+  db.close();
+});
+
+test('invalid reminders are rejected', () => {
+  const db = openDatabase(':memory:');
+  const input = { title: 'Дело', intervalDays: 5, dueDate: '2026-01-01' };
+  for (const change of [{ title: ' ' }, { intervalDays: 0 }, { intervalDays: 1.5 }, { dueDate: '2026-02-30' }]) {
+    assert.throws(() => createReminder(db, 1, { ...input, ...change }));
+  }
+  db.close();
+});
+
+function signedData(token, authDate) {
+  const params = new URLSearchParams({ auth_date: String(authDate), user: JSON.stringify({ id: 123 }) });
+  const check = [...params.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join('\n');
+  const secret = createHmac('sha256', 'WebAppData').update(token).digest();
+  params.set('hash', createHmac('sha256', secret).update(check).digest('hex'));
+  return params.toString();
+}
+
+test('Telegram authentication rejects tampering, expiration and invalid tokens', () => {
+  const now = 1760000000000;
+  const data = signedData('test-token', now / 1000);
+  assert.equal(verifyTelegramData(data, 'test-token', now), 123);
+  assert.throws(() => verifyTelegramData(data.replace('123', '124'), 'test-token', now));
+  assert.throws(() => verifyTelegramData(data, 'other-token', now));
+  assert.throws(() => verifyTelegramData(data, 'test-token', now + 86401000));
+});

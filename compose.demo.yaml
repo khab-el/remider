@@ -1,0 +1,13 @@
+services:
+  demo:
+    build: .
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      DEMO_MODE: "1"
+      DEMO_LISTEN_HOST: "0.0.0.0"
+    volumes:
+      - reminder-demo-data:/app/data
+
+volumes:
+  reminder-demo-data:
