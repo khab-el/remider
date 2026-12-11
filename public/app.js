@@ -18,7 +18,13 @@ function updateVisibleViewport() {
   const viewport = window.visualViewport;
   if (!viewport) return;
   document.documentElement.style.setProperty('--viewport-height', `${viewport.height}px`);
-  document.documentElement.style.setProperty('--viewport-bottom', `${Math.max(0, window.innerHeight - viewport.offsetTop - viewport.height)}px`);
+  document.documentElement.style.setProperty('--viewport-top', `${viewport.offsetTop}px`);
+}
+// On touch screens autofocus opens the keyboard and makes iOS scroll the sheet away.
+function openDialog(target, field) {
+  target.showModal();
+  target.scrollTop = 0;
+  if (matchMedia('(pointer: fine)').matches) field.focus({ preventScroll: true });
 }
 window.visualViewport?.addEventListener('resize', updateVisibleViewport);
 window.visualViewport?.addEventListener('scroll', updateVisibleViewport);
@@ -393,8 +399,7 @@ function openCategory(category = null) {
   categoryForm.elements.name.value = category?.name || '';
   categoryForm.elements.color.value = category?.color || '#8e6eeb';
   $('#category-error').hidden = true;
-  categoryDialog.showModal();
-  categoryForm.elements.name.focus();
+  openDialog(categoryDialog, categoryForm.elements.name);
 }
 
 function renderCategories() {
@@ -683,8 +688,7 @@ function openForm(reminder = null, kind = 'task') {
   }
   $('#form-error').hidden = true;
   updateFormFields();
-  dialog.showModal();
-  form.elements.title.focus();
+  openDialog(dialog, form.elements.title);
 }
 
 $('#add-toggle').addEventListener('click', () => openForm());

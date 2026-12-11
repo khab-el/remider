@@ -21,6 +21,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 17px; color: #b6b5c3; }
 input, select, textarea { display: block; width: 100%; margin-top: 8px; padding: 13px; border: 1px solid #393a46; border-radius: 12px; background: #111219; color: #f3f2f9; min-width: 0; }
 input[type="color"] { height: 48px; padding: 5px; }
+input[type="time"], input[type="date"] { -webkit-appearance: none; appearance: none; max-width: 100%; min-height: 50px; text-align: left; }
+input::-webkit-date-and-time-value { text-align: left; }
 fieldset { border: 0; padding: 0; margin: 0 0 16px; }
 legend { font-size: 13px; color: #b6b5c3; font-weight: 600; }
 .weekday-options { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
@@ -100,5 +102,6 @@ dialog::backdrop { background: #05050ac9; }
   input, select, textarea { font-size: 16px; }
   .form-row { display: block; }
   .form-row label { width: 100%; }
-  dialog { position: fixed; inset: auto 0 var(--viewport-bottom, 0px); width: 100%; max-width: none; max-height: calc(var(--viewport-height, 100dvh) - 12px); margin: 0; border-radius: 24px 24px 0 0; }
+  /* Bottom edge follows the visible viewport, so the sheet stays above the keyboard. */
+  dialog { position: fixed; inset: calc(var(--viewport-top, 0px) + var(--viewport-height, 100dvh)) 0 auto; transform: translateY(-100%); width: 100%; max-width: none; max-height: calc(var(--viewport-height, 100dvh) - 12px); margin: 0; border-radius: 24px 24px 0 0; }
 }
