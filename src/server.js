@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { InputError, completeMissed, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, missedOccurrences, openDatabase, resetDueRoutines, routineStatistics, saveCategory, saveSettings, scheduledNotification, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from './core.js';
+import { InputError, completeMissed, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, missedOccurrences, notificationText, openDatabase, resetDueRoutines, routineStatistics, saveCategory, saveSettings, scheduledNotification, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from './core.js';
 import { createGroup, createInvite, deleteGroup, groupStats, joinGroup, leaveGroup, listGroups, requireMembership, saveProfile } from './groups.js';
 import { RateLimiter } from './rate-limit.js';
 import { deleteWish, fetchPreview, insertWish, listWishes, setWishBought, validateWish, wishImage } from './wishes.js';
@@ -99,7 +99,7 @@ async function synthesizeNotification(text) {
   const response = await fetch(ttsUrl, {
     method: 'POST',
     headers: { 'content-type': 'text/plain; charset=utf-8' },
-    body: text.replaceAll('\n', '. '),
+    body: text.replace(/:?\n+(?:- )?/g, '. '),
     redirect: 'error',
     signal: AbortSignal.timeout(10000),
   });
@@ -128,10 +128,80 @@ function pendingNotification({ id, recipient_id: recipientId }) {
   const reminder = scheduledNotification(current, new Date(), defaults);
   if (!reminder) return null;
   const sharedGroup = reminder.user_id < 0
-    ? db.prepare('SELECT name FROM shared_groups WHERE id = ?').get(-reminder.user_id)
+    ? db.prepare('SELECT name FROM shared_groups WHERE id = ?').get(-reminder.user_id)?.name
     : null;
-  const text = `${reminder.due_date < reminder.today ? 'Просрочено' : 'Сегодня'}: ${reminder.title}${sharedGroup ? `\nОбщая группа: ${sharedGroup.name}` : ''}${reminder.group_name ? `\nКатегория: ${reminder.group_name}` : ''}`;
-  return { ...reminder, text };
+  return { ...reminder, recipient_id: recipientId, overdue: reminder.due_date < reminder.today, sharedGroup };
+}
+
+function pendingNotifications(candidates) {
+  const reminders = candidates.map(pendingNotification).filter(Boolean);
+  return { reminders, text: notificationText(reminders) };
+}
+
+function splitMessage(text, limit = 4096) {
+  const parts = [];
+  let part = '';
+  for (const line of text.split('\n')) {
+    const next = part ? `${part}\n${line}` : line;
+    if (next.length <= limit) {
+      part = next;
+    } else {
+      if (part) parts.push(part);
+      part = line.slice(0, limit);
+    }
+  }
+  if (part) parts.push(part);
+  return parts;
+}
+
+function markNotified(reminder) {
+  if (reminder.user_id > 0) {
+    db.prepare('UPDATE reminders SET notified_date = ? WHERE id = ? AND due_date = ? AND version = ?')
+      .run(reminder.today, reminder.id, reminder.due_date, reminder.version);
+  } else {
+    db.prepare(`INSERT INTO group_notifications (reminder_id, user_id, cycle, notified_date)
+      SELECT id, ?, notification_cycle, ? FROM reminders
+      WHERE id = ? AND user_id = ? AND due_date = ? AND version = ?
+        AND EXISTS (SELECT 1 FROM group_members WHERE group_id = -reminders.user_id AND user_id = ?)
+      ON CONFLICT(reminder_id, user_id, cycle) DO UPDATE SET notified_date = excluded.notified_date`)
+      .run(reminder.recipient_id, reminder.today, reminder.id, reminder.user_id, reminder.due_date,
+        reminder.version, reminder.recipient_id);
+  }
+}
+
+async function sendRecipientNotifications(recipientId, candidates) {
+  let pending = pendingNotifications(candidates);
+  if (!pending.reminders.length) return;
+  const voiceFormat = () => db.prepare('SELECT notify_format FROM user_settings WHERE user_id = ?').get(recipientId)?.notify_format === 'voice';
+  let voice;
+  if (ttsUrl && voiceFormat()) {
+    const caption = pending.text;
+    try {
+      voice = await synthesizeNotification(caption);
+    } catch (error) {
+      console.error(`Notification for ${recipientId} synthesis failed; using text:`, error.message);
+    }
+    // Reminders, group membership, or the delivery preference can change during synthesis.
+    pending = pendingNotifications(candidates);
+    if (!pending.reminders.length) return;
+    if (!voiceFormat() || pending.text !== caption) voice = undefined;
+  }
+  const messages = splitMessage(pending.text);
+  if (voice) {
+    const form = new FormData();
+    form.set('chat_id', String(recipientId));
+    form.set('voice', voice, 'reminder.ogg');
+    if (pending.text.length <= 1024) {
+      form.set('caption', pending.text);
+      form.set('reply_markup', JSON.stringify(keyboard));
+      messages.length = 0;
+    }
+    await telegram('sendVoice', form, AbortSignal.timeout(20000));
+  }
+  for (const text of messages) {
+    await telegram('sendMessage', { chat_id: recipientId, text, reply_markup: keyboard });
+  }
+  for (const reminder of pending.reminders) markNotified(reminder);
 }
 
 let sending = false;
@@ -139,48 +209,12 @@ async function sendNotifications() {
   if (sending) return;
   sending = true;
   try {
-    const reminders = dueNotifications(db, new Date(), defaults);
-    for (const candidate of reminders) {
+    const recipients = Map.groupBy(dueNotifications(db, new Date(), defaults), candidate => candidate.recipient_id);
+    for (const [recipientId, candidates] of recipients) {
       try {
-        let reminder = pendingNotification(candidate);
-        if (!reminder) continue;
-        let voice;
-        if (ttsUrl && reminder.notify_format === 'voice') {
-          const caption = reminder.text;
-          try {
-            voice = await synthesizeNotification(caption);
-          } catch (error) {
-            console.error(`Notification ${candidate.id} synthesis failed; using text:`, error.message);
-          }
-          // A reminder, group membership, or the delivery preference can change during synthesis.
-          reminder = pendingNotification(candidate);
-          if (!reminder) continue;
-          if (reminder.notify_format !== 'voice' || reminder.text !== caption) voice = undefined;
-        }
-        if (voice) {
-          const form = new FormData();
-          form.set('chat_id', String(candidate.recipient_id));
-          form.set('voice', voice, 'reminder.ogg');
-          form.set('caption', reminder.text);
-          form.set('reply_markup', JSON.stringify(keyboard));
-          await telegram('sendVoice', form, AbortSignal.timeout(20000));
-        } else {
-          await telegram('sendMessage', { chat_id: candidate.recipient_id, text: reminder.text, reply_markup: keyboard });
-        }
-        if (reminder.user_id > 0) {
-          db.prepare('UPDATE reminders SET notified_date = ? WHERE id = ? AND due_date = ? AND version = ?')
-            .run(reminder.today, reminder.id, reminder.due_date, reminder.version);
-        } else {
-          db.prepare(`INSERT INTO group_notifications (reminder_id, user_id, cycle, notified_date)
-            SELECT id, ?, notification_cycle, ? FROM reminders
-            WHERE id = ? AND user_id = ? AND due_date = ? AND version = ?
-              AND EXISTS (SELECT 1 FROM group_members WHERE group_id = -reminders.user_id AND user_id = ?)
-            ON CONFLICT(reminder_id, user_id, cycle) DO UPDATE SET notified_date = excluded.notified_date`)
-            .run(candidate.recipient_id, reminder.today, reminder.id, reminder.user_id, reminder.due_date,
-              reminder.version, candidate.recipient_id);
-        }
+        await sendRecipientNotifications(recipientId, candidates);
       } catch (error) {
-        console.error(`Notification ${candidate.id} failed:`, error);
+        console.error(`Notifications for ${recipientId} failed:`, error);
       }
     }
   } finally {

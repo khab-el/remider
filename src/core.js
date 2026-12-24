@@ -246,6 +246,34 @@ export function scheduledNotification(reminder, now, defaults, times = new Map()
   return { ...reminder, today };
 }
 
+function taskCount(count) {
+  const tens = count % 100;
+  const ones = count % 10;
+  const word = tens >= 11 && tens <= 14 ? 'дел' : ones === 1 ? 'дело' : ones >= 2 && ones <= 4 ? 'дела' : 'дел';
+  return count === 1 ? word : `${count} ${word}`;
+}
+
+export function notificationText(items) {
+  const sections = new Map();
+  for (const item of items) {
+    const key = `${item.overdue ? 0 : 1}:${item.sharedGroup ?? ''}`;
+    if (!sections.has(key)) sections.set(key, { ...item, titles: [] });
+    sections.get(key).titles.push(item.title);
+  }
+  return [...sections.entries()]
+    .sort(([a], [b]) => a[0].localeCompare(b[0]) || (b.length > 2) - (a.length > 2))
+    .map(([, { overdue, sharedGroup, titles }]) => {
+      const count = titles.length;
+      const header = sharedGroup
+        ? `${overdue ? 'У вас просрочено' : 'На сегодня'} ${taskCount(count)} из общей группы «${sharedGroup}»:`
+        : overdue
+          ? `У вас ${count === 1 ? 'просрочено личное дело' : 'просрочены личные дела'}:`
+          : `На сегодня ${count === 1 ? 'личное дело' : 'личные дела'}:`;
+      return [header, ...titles.map(title => `- ${title}`)].join('\n');
+    })
+    .join('\n\n');
+}
+
 export function dueNotifications(db, now, defaults) {
   const reminders = db.prepare(`SELECT r.*, r.user_id AS recipient_id, s.notify_time, s.time_zone
     FROM reminders r LEFT JOIN user_settings s ON s.user_id = r.user_id WHERE r.user_id > 0

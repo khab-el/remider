@@ -99,13 +99,13 @@ test('shared group joins through the bot, isolates members, and notifies each pa
   const text = sent.find(message => message.body.chat_id === 201).body;
   const voice = sent.find(message => message.body.chat_id === '202').body;
   assert.equal(voice.caption.replaceAll('\r\n', '\n'), text.text);
-  assert.match(text.text, /Корм\nОбщая группа: Семья$/);
+  assert.match(text.text, /^На сегодня дело из общей группы «Семья»:\n- Корм$/);
   assert.deepEqual(voice.reply_markup, text.reply_markup);
   assert.deepEqual(voice.voice, { name: 'reminder.ogg', type: 'audio/ogg', contents: 'OggS fixture' });
   assert.match(sent.find(message => message.body.chat_id === 204).body.text, /Запасной текст/);
   assert.deepEqual(synthesisRequests.sort((a, b) => a.text.localeCompare(b.text)), [
-    { path: '/synthesize', text: 'Сегодня: Запасной текст' },
-    { path: '/synthesize', text: 'Сегодня: Корм. Общая группа: Семья' },
+    { path: '/synthesize', text: 'На сегодня дело из общей группы «Семья». Корм' },
+    { path: '/synthesize', text: 'На сегодня личное дело. Запасной текст' },
   ]);
   const deliveries = new DatabaseSync(database, { readOnly: true });
   try {
@@ -188,6 +188,7 @@ test('HTTP API isolates users, completes reminders once, and sends due notificat
   const db = openDatabase(database);
   createReminder(db, 101, { title: 'На сегодня', intervalDays: 5, dueDate: today });
   const overdueId = createReminder(db, 103, { title: 'Просроченное дело', intervalDays: 5, dueDate: addDays(today, -2) });
+  const secondDueId = createReminder(db, 103, { title: 'Ещё сегодня', intervalDays: 5, dueDate: today });
   saveSettings(db, 103, { notifyTime: '00:00', timeZone: 'UTC', notifyFormat: 'voice' });
   const alreadyNotifiedId = createReminder(db, 104, { title: 'Уже напомнили', intervalDays: 5, dueDate: addDays(today, -1) });
   createReminder(db, 105, { title: 'Будущее дело', intervalDays: 5, dueDate: addDays(today, 1) });
@@ -312,9 +313,10 @@ test('HTTP API isolates users, completes reminders once, and sends due notificat
   assert.equal((await request('/api/reminders', 107)).status, 200);
   const sent = (await readFile(telegramLog, 'utf8')).trim().split('\n').map(JSON.parse);
   assert.equal(sent.length, 2);
-  assert.match(sent.find(message => message.body.chat_id === 101).body.text, /Сегодня: На сегодня/);
-  assert.match(sent.find(message => message.body.chat_id === 103).body.text, /Просрочено: Просроченное дело/);
+  assert.match(sent.find(message => message.body.chat_id === 101).body.text, /^На сегодня личное дело:\n- На сегодня$/);
+  assert.match(sent.find(message => message.body.chat_id === 103).body.text, /^У вас просрочено личное дело:\n- Просроченное дело\n\nНа сегодня личное дело:\n- Ещё сегодня$/);
   const updatedDb = openDatabase(database);
   assert.equal(updatedDb.prepare('SELECT notified_date FROM reminders WHERE id = ?').get(overdueId).notified_date, today);
+  assert.equal(updatedDb.prepare('SELECT notified_date FROM reminders WHERE id = ?').get(secondDueId).notified_date, today);
   updatedDb.close();
 });

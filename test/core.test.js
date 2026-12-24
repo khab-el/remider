@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { addDays, completeMissed, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, missedOccurrences, openDatabase, resetDueRoutines, routineStatistics, saveCategory, saveSettings, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from '../src/core.js';
+import { addDays, completeMissed, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, missedOccurrences, notificationText, openDatabase, resetDueRoutines, routineStatistics, saveCategory, saveSettings, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from '../src/core.js';
 
 test('completion restarts the interval from the actual local completion date', () => {
   const db = openDatabase(':memory:');
@@ -409,4 +409,21 @@ test('late completion of a fixed schedule keeps skipped dates as missed and undo
   uncheckReminder(db, 1, id, '2026-12-24', '2026-12-23', 1);
   assert.deepEqual(dates(), ['2026-12-22', '2026-12-21', '2026-12-20']);
   db.close();
+});
+
+test('notifications for one recipient are combined by status and shared group', () => {
+  assert.equal(notificationText([
+    { title: 'купить корм', overdue: false, sharedGroup: null },
+    { title: 'блабла', overdue: true, sharedGroup: null },
+    { title: 'почистить лотки', overdue: true, sharedGroup: 'Куржуки' },
+    { title: 'заказать елку', overdue: true, sharedGroup: 'Куржуки' },
+    { title: 'полить цветы', overdue: false, sharedGroup: 'Куржуки' },
+  ]), [
+    'У вас просрочено 2 дела из общей группы «Куржуки»:\n- почистить лотки\n- заказать елку',
+    'У вас просрочено личное дело:\n- блабла',
+    'На сегодня дело из общей группы «Куржуки»:\n- полить цветы',
+    'На сегодня личное дело:\n- купить корм',
+  ].join('\n\n'));
+  const many = Array.from({ length: 5 }, (_, index) => ({ title: `дело ${index}`, overdue: true, sharedGroup: null }));
+  assert.match(notificationText(many), /^У вас просрочены личные дела:\n- дело 0/);
 });
