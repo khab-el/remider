@@ -29,7 +29,7 @@ function openDialog(target, field) {
 window.visualViewport?.addEventListener('resize', updateVisibleViewport);
 window.visualViewport?.addEventListener('scroll', updateVisibleViewport);
 updateVisibleViewport();
-let state = { reminders: [], completions: [], wishes: [], today: '' };
+let state = { reminders: [], completions: [], missed: [], wishes: [], today: '' };
 let selectedGroup = '';
 let selectedDate = '';
 let month = '';
@@ -364,16 +364,65 @@ async function removeReminder(reminder) {
   } catch (error) { showError(error.message); }
 }
 
+function missedItem(missed) {
+  const reminder = state.reminders.find(r => r.id === missed.reminder_id);
+  const item = document.createElement('div');
+  item.className = 'item history-item missed-item';
+  const details = document.createElement('div');
+  details.className = 'item-main';
+  details.append(text('div', reminder?.title || 'Удалённое дело', 'item-title'));
+  details.append(text('div', `Пропущено · ${reminder?.kind === 'routine' ? 'Рутина' : 'Дело'}${reminder?.group_name ? ` · ${reminder.group_name}` : ''}`, 'item-detail'));
+  const weekAgo = new Date(`${state.today}T00:00:00Z`);
+  weekAgo.setUTCDate(weekAgo.getUTCDate() - 7);
+  if (reminder && missed.scheduled_date >= weekAgo.toISOString().slice(0, 10)) {
+    const row = document.createElement('div');
+    row.className = 'missed-actions';
+    const date = document.createElement('input');
+    date.type = 'date';
+    date.min = missed.scheduled_date;
+    date.max = state.today;
+    date.value = missed.scheduled_date;
+    date.setAttribute('aria-label', `Дата выполнения: ${reminder.title}`);
+    const done = text('button', 'Выполнено', 'restore-button');
+    done.type = 'button';
+    done.addEventListener('click', async () => {
+      done.disabled = true;
+      try {
+        await api(`/api/reminders/${reminder.id}/missed`, { method: 'POST', body: JSON.stringify({
+          scheduledDate: missed.scheduled_date, completedDate: date.value, version: reminder.version,
+        }) });
+        showError('');
+        await reload();
+      } catch (error) {
+        showError(error.message);
+        done.disabled = false;
+      }
+    });
+    row.append(date, done);
+    details.append(row);
+  }
+  item.append(text('span', '✕', 'missed-mark'), details);
+  return item;
+}
+
 function renderHistory() {
-  $('#history-period').textContent = `Выполнено за ${state.today.slice(0, 4)} год`;
+  $('#history-period').textContent = `История за ${state.today.slice(0, 4)} год`;
   const root = $('#history-list');
   root.replaceChildren();
-  if (!state.completions.length) root.append(text('p', 'Здесь появятся выполненные дела и рутины', 'empty'));
+  const entries = [
+    ...state.completions.map(completion => ({ date: completion.completed_date, completion })),
+    ...state.missed.map(missed => ({ date: missed.scheduled_date, missed })),
+  ].sort((a, b) => b.date.localeCompare(a.date));
+  if (!entries.length) root.append(text('p', 'Здесь появятся выполненные и пропущенные дела и рутины', 'empty'));
   let day = '';
-  for (const completion of state.completions) {
-    if (day !== completion.completed_date) {
-      day = completion.completed_date;
+  for (const { date, completion, missed } of entries) {
+    if (day !== date) {
+      day = date;
       root.append(text('h2', formatDate(day), 'group-title'));
+    }
+    if (missed) {
+      root.append(missedItem(missed));
+      continue;
     }
     const item = document.createElement('div');
     item.className = 'item history-item';

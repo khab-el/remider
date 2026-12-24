@@ -140,6 +140,11 @@ export function openDatabase(path) {
       is_bought INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS wishes_user_bought ON wishes(user_id, is_bought, id);
+    CREATE TABLE IF NOT EXISTS missed (
+      reminder_id INTEGER NOT NULL REFERENCES reminders(id) ON DELETE CASCADE,
+      scheduled_date TEXT NOT NULL,
+      PRIMARY KEY (reminder_id, scheduled_date)
+    );
   `);
   const columns = new Set(db.prepare('PRAGMA table_info(reminders)').all().map(column => column.name));
   for (const [name, definition] of [
@@ -412,6 +417,91 @@ function nextDue(reminder, today) {
   throw new Error('No scheduled weekdays');
 }
 
+const fixedModes = ['daily', 'weekly', 'weekdays', 'monthly'];
+
+function scheduleAfter(reminder, date) {
+  return nextDue({ ...reminder, due_date: date, missed_policy: 'queue' }, date);
+}
+
+// Scheduled dates starting at `from` and before `until`; only fixed schedules repeat without a completion.
+function occurrences(reminder, from, until, since = from) {
+  const dates = [];
+  for (let date = from, step = 0; date < until && step < 1000; step++) {
+    if (date >= since) dates.push(date);
+    if (!fixedModes.includes(reminder.repeat_mode)) break;
+    date = scheduleAfter(reminder, date);
+  }
+  return dates;
+}
+
+function recordMissed(db, reminder, from, until) {
+  const insert = db.prepare('INSERT OR IGNORE INTO missed (reminder_id, scheduled_date) VALUES (?, ?)');
+  for (const date of occurrences(reminder, from, until)) insert.run(reminder.id, date);
+}
+
+// Fixed-schedule dates skipped between the completed occurrence and the completion day.
+function recordSkipped(db, reminder, scheduledDate, completedDate, dueDate) {
+  if (fixedModes.includes(reminder.repeat_mode)) {
+    recordMissed(db, reminder, scheduleAfter(reminder, scheduledDate), dueDate < completedDate ? dueDate : completedDate);
+  }
+}
+
+export function missedOccurrences(db, userId, today, since) {
+  const stored = db.prepare(`SELECT m.reminder_id, m.scheduled_date FROM missed m JOIN reminders r ON r.id = m.reminder_id
+    WHERE r.user_id = ? AND m.scheduled_date >= ? AND m.scheduled_date < ?`).all(userId, since, today);
+  const overdue = db.prepare(`SELECT * FROM reminders WHERE user_id = ? AND due_date < ?
+    AND NOT (repeat_mode = 'once' AND is_checked = 1)`).all(userId, today);
+  for (const reminder of overdue) {
+    for (const date of occurrences(reminder, reminder.due_date, today, since)) stored.push({ reminder_id: reminder.id, scheduled_date: date });
+  }
+  return stored.sort((a, b) => b.scheduled_date.localeCompare(a.scheduled_date) || a.reminder_id - b.reminder_id);
+}
+
+export function completeMissed(db, userId, id, scheduledDate, completedDate, today, expectedVersion, actorId = userId) {
+  if (!validDate(scheduledDate) || !validDate(completedDate) || scheduledDate < addDays(today, -7) || scheduledDate >= today ||
+      completedDate < scheduledDate || completedDate > today) {
+    throw new InputError('Отметить можно пропуски за последние 7 дней датой от срока до сегодня');
+  }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const reminder = db.prepare('SELECT * FROM reminders WHERE id = ? AND user_id = ?').get(id, userId);
+    if (!reminder) throw new InputError('Напоминание не найдено');
+    const insertCompletion = db.prepare('INSERT INTO completions (reminder_id, completed_date, scheduled_date, completed_by) VALUES (?, ?, ?, ?)');
+    if (db.prepare('DELETE FROM missed WHERE reminder_id = ? AND scheduled_date = ?').run(id, scheduledDate).changes) {
+      insertCompletion.run(id, completedDate, scheduledDate, actorId);
+      db.exec('COMMIT');
+      return reminder.due_date;
+    }
+    if (reminder.version !== expectedVersion) throw new InputError('Напоминание уже изменилось. Обновите список');
+    if ((reminder.repeat_mode === 'once' && reminder.is_checked) ||
+        !occurrences(reminder, reminder.due_date, today).includes(scheduledDate)) {
+      throw new InputError('Пропуск не найден. Обновите список');
+    }
+    recordMissed(db, reminder, reminder.due_date, scheduledDate);
+    const completion = insertCompletion.run(id, completedDate, scheduledDate, actorId);
+    const dueDate = nextDue({ ...reminder, due_date: scheduledDate }, completedDate);
+    recordSkipped(db, reminder, scheduledDate, completedDate, dueDate);
+    // A next due date that has already come stays pending instead of looking completed.
+    const checked = reminder.repeat_mode === 'once' || dueDate > today;
+    let lastStep = null;
+    if (reminder.kind === 'routine') {
+      db.prepare('UPDATE routine_steps SET is_checked = ? WHERE reminder_id = ?').run(Number(checked), id);
+      lastStep = db.prepare('SELECT id FROM routine_steps WHERE reminder_id = ? ORDER BY position DESC, id DESC').get(id)?.id ?? null;
+    }
+    db.prepare(`UPDATE reminders SET due_date = ?, notified_date = ?, is_checked = ?,
+      previous_due_date = ?, previous_notified_date = ?, last_completion_id = ?, last_completed_step_id = ?,
+      notification_cycle = notification_cycle + ?, version = version + 1 WHERE id = ?`)
+      .run(dueDate, checked ? null : reminder.notified_date, Number(checked),
+        checked ? reminder.due_date : null, checked ? reminder.notified_date : null,
+        checked ? Number(completion.lastInsertRowid) : null, checked ? lastStep : null, Number(checked), id);
+    db.exec('COMMIT');
+    return dueDate;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export function completeReminder(db, userId, id, expectedDueDate, today, expectedVersion, startNextCycle = false, actorId = userId) {
   if (typeof startNextCycle !== 'boolean') throw new InputError('Некорректное состояние напоминания');
   db.exec('BEGIN IMMEDIATE');
@@ -427,6 +517,7 @@ export function completeReminder(db, userId, id, expectedDueDate, today, expecte
     const completion = db.prepare('INSERT INTO completions (reminder_id, completed_date, scheduled_date, completed_by) VALUES (?, ?, ?, ?)')
       .run(id, today, reminder.due_date, actorId);
     const dueDate = nextDue(reminder, today);
+    recordSkipped(db, reminder, reminder.due_date, today, dueDate);
     db.prepare(`UPDATE reminders SET due_date = ?, notified_date = NULL, is_checked = 1,
       previous_due_date = ?, previous_notified_date = ?, last_completion_id = ?, notification_cycle = notification_cycle + 1,
       version = version + 1 WHERE id = ?`)
@@ -456,6 +547,7 @@ export function uncheckReminder(db, userId, id, expectedDueDate, today, expected
         .run(reminder.last_completion_id, id);
       if (deleted.changes !== 1) throw new Error('Completion history not found for undo');
       if (userId < 0) db.prepare('DELETE FROM group_notifications WHERE reminder_id = ? AND cycle = ?').run(id, reminder.notification_cycle);
+      db.prepare('DELETE FROM missed WHERE reminder_id = ? AND scheduled_date >= ?').run(id, reminder.previous_due_date);
       dueDate = reminder.previous_due_date;
       notifiedDate = reminder.previous_notified_date;
     }
@@ -522,10 +614,12 @@ export function toggleRoutineStep(db, userId, id, stepId, checked, expectedVersi
     if (remaining === 0) {
       const completion = db.prepare('INSERT INTO completions (reminder_id, completed_date, scheduled_date, completed_by) VALUES (?, ?, ?, ?)')
         .run(id, today, reminder.due_date, actorId);
+      const dueDate = nextDue(reminder, today);
+      recordSkipped(db, reminder, reminder.due_date, today, dueDate);
       db.prepare(`UPDATE reminders SET due_date = ?, notified_date = NULL, is_checked = 1,
         previous_due_date = ?, previous_notified_date = ?, last_completion_id = ?, last_completed_step_id = ?,
         notification_cycle = notification_cycle + 1, version = version + 1 WHERE id = ?`)
-        .run(nextDue(reminder, today), reminder.due_date, reminder.notified_date, Number(completion.lastInsertRowid), stepId, id);
+        .run(dueDate, reminder.due_date, reminder.notified_date, Number(completion.lastInsertRowid), stepId, id);
     } else {
       db.prepare('UPDATE reminders SET version = version + 1 WHERE id = ?').run(id);
     }

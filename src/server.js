@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { InputError, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, openDatabase, resetDueRoutines, routineStatistics, saveCategory, saveSettings, scheduledNotification, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from './core.js';
+import { InputError, completeMissed, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, missedOccurrences, openDatabase, resetDueRoutines, routineStatistics, saveCategory, saveSettings, scheduledNotification, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from './core.js';
 import { createGroup, createInvite, deleteGroup, groupStats, joinGroup, leaveGroup, listGroups, requireMembership, saveProfile } from './groups.js';
 import { RateLimiter } from './rate-limit.js';
 import { deleteWish, fetchPreview, insertWish, listWishes, setWishBought, validateWish, wishImage } from './wishes.js';
@@ -339,7 +339,8 @@ async function handle(req, res) {
       ORDER BY c.completed_date DESC, c.id DESC`).all(scopeId, `${year}-01-01`, `${year + 1}-01-01`);
     const groups = listGroups(db, userId);
     const stats = scopeId < 0 ? groupStats(db, -scopeId, userId) : null;
-    return respond(res, 200, { reminders, completions, categories, wishes: listWishes(db, scopeId), today, settings, groups, stats, userId, demo: demoMode, voiceAvailable: Boolean(ttsUrl) });
+    const missed = missedOccurrences(db, scopeId, today, `${year}-01-01`);
+    return respond(res, 200, { reminders, completions, missed, categories, wishes: listWishes(db, scopeId), today, settings, groups, stats, userId, demo: demoMode, voiceAvailable: Boolean(ttsUrl) });
   }
   if (req.method === 'POST' && url.pathname === '/api/wishes') {
     try {
@@ -443,6 +444,17 @@ async function handle(req, res) {
       const dueDate = completeMatch[2] === 'complete'
         ? completeReminder(db, scopeId, Number(completeMatch[1]), body.dueDate, today, body.version, body.startNextCycle ?? false, userId)
         : uncheckReminder(db, scopeId, Number(completeMatch[1]), body.dueDate, today, body.version);
+      return respond(res, 200, { dueDate });
+    } catch (error) {
+      if (!(error instanceof InputError)) throw error;
+      return respond(res, inputErrorStatus(error), { error: error.message });
+    }
+  }
+  const missedMatch = url.pathname.match(/^\/api\/reminders\/(\d+)\/missed$/);
+  if (req.method === 'POST' && missedMatch) {
+    try {
+      const body = await readJson(req);
+      const dueDate = completeMissed(db, scopeId, Number(missedMatch[1]), body?.scheduledDate, body?.completedDate, today, body?.version, userId);
       return respond(res, 200, { dueDate });
     } catch (error) {
       if (!(error instanceof InputError)) throw error;

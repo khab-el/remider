@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { addDays, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, openDatabase, resetDueRoutines, routineStatistics, saveCategory, saveSettings, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from '../src/core.js';
+import { addDays, completeMissed, completeReminder, createReminder, dueNotifications, editReminder, getSettings, localDate, missedOccurrences, openDatabase, resetDueRoutines, routineStatistics, saveCategory, saveSettings, toggleRoutineStep, uncheckReminder, validDate, verifyTelegramData } from '../src/core.js';
 
 test('completion restarts the interval from the actual local completion date', () => {
   const db = openDatabase(':memory:');
@@ -372,4 +372,41 @@ test('Telegram authentication rejects tampering, expiration and invalid tokens',
   assert.throws(() => verifyTelegramData(data.replace('123', '124'), 'test-token', now));
   assert.throws(() => verifyTelegramData(data, 'other-token', now));
   assert.throws(() => verifyTelegramData(data, 'test-token', now + 86401000));
+});
+
+test('missed due dates stay in history and can be completed within a week, rescheduling from the chosen date', () => {
+  const db = openDatabase(':memory:');
+  const due = id => ({ ...db.prepare('SELECT due_date, is_checked, version FROM reminders WHERE id = ?').get(id) });
+  const missed = () => missedOccurrences(db, 1, '2026-12-25', '2026-01-01').map(m => `${m.reminder_id}:${m.scheduled_date}`);
+  const litter = createReminder(db, 1, { title: 'Пелёнка', intervalDays: 5, dueDate: '2026-12-10' });
+  const daily = createReminder(db, 1, { title: 'Вода', intervalDays: 1, dueDate: '2026-12-22', repeatMode: 'daily' });
+  assert.deepEqual(missed(), [`${daily}:2026-12-24`, `${daily}:2026-12-23`, `${daily}:2026-12-22`, `${litter}:2026-12-10`]);
+  assert.throws(() => completeMissed(db, 1, litter, '2026-12-10', '2026-12-20', '2026-12-25', 0), /7 дней/);
+
+  assert.equal(completeMissed(db, 1, daily, '2026-12-23', '2026-12-24', '2026-12-25', 0), '2026-12-25');
+  assert.deepEqual(due(daily), { due_date: '2026-12-25', is_checked: 0, version: 1 });
+  assert.deepEqual(missed(), [`${daily}:2026-12-22`, `${litter}:2026-12-10`]);
+  assert.deepEqual({ ...db.prepare('SELECT completed_date, scheduled_date FROM completions WHERE reminder_id = ?').get(daily) },
+    { completed_date: '2026-12-24', scheduled_date: '2026-12-23' });
+  completeMissed(db, 1, daily, '2026-12-22', '2026-12-22', '2026-12-25', 99);
+  assert.deepEqual(missed(), [`${litter}:2026-12-10`]);
+  assert.equal(due(daily).due_date, '2026-12-25');
+
+  const late = createReminder(db, 1, { title: 'Пелёнка 2', intervalDays: 5, dueDate: '2026-12-19' });
+  assert.equal(completeMissed(db, 1, late, '2026-12-19', '2026-12-21', '2026-12-25', 0), '2026-12-26');
+  assert.equal(due(late).is_checked, 1);
+  assert.equal(uncheckReminder(db, 1, late, '2026-12-26', '2026-12-25', 1), '2026-12-19');
+  assert.ok(missed().includes(`${late}:2026-12-19`));
+  db.close();
+});
+
+test('late completion of a fixed schedule keeps skipped dates as missed and undo removes them', () => {
+  const db = openDatabase(':memory:');
+  const id = createReminder(db, 1, { title: 'Вода', intervalDays: 1, dueDate: '2026-12-20', repeatMode: 'daily' });
+  assert.equal(completeReminder(db, 1, id, '2026-12-20', '2026-12-23', 0), '2026-12-24');
+  const dates = () => missedOccurrences(db, 1, '2026-12-23', '2026-01-01').map(m => m.scheduled_date);
+  assert.deepEqual(dates(), ['2026-12-22', '2026-12-21']);
+  uncheckReminder(db, 1, id, '2026-12-24', '2026-12-23', 1);
+  assert.deepEqual(dates(), ['2026-12-22', '2026-12-21', '2026-12-20']);
+  db.close();
 });

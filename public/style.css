@@ -76,6 +76,11 @@ dialog::backdrop { background: #05050ac9; }
 .task-status { border-top: 1px solid #383841; margin-top: 14px; padding-top: 14px; }
 .routine-stats { color: #b6a8ff; font-size: 12px; margin-top: 10px; }
 .history-item { align-items: center; }
+.missed-mark { color: #e07a8b; }
+.missed-item .item-title { color: #c9c9d4; }
+.missed-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.missed-actions input { margin: 0; padding: 8px 10px; min-height: 0; flex: 1 1 auto; }
+.missed-actions button { flex: none; }
 .calendar-header h2 { margin: 0; text-transform: capitalize; }
 .calendar-header button { font-size: 30px; color: #ab9aff; padding: 0 12px; }
 .calendar { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; text-align: center; margin: 15px 0 24px; }
