@@ -320,7 +320,7 @@ async function handle(req, res) {
   resetDueRoutines(db, scopeId, today);
   if (req.method === 'GET' && url.pathname === '/api/reminders') {
     const reminders = db.prepare(`SELECT id, title, group_name, interval_days, due_date, is_checked, version,
-      kind, repeat_mode, weekdays, reminder_time, missed_policy, last_completion_id
+      kind, repeat_mode, weekdays, reminder_time, missed_policy, month_day, last_completion_id
       FROM reminders WHERE user_id = ? ORDER BY due_date, id`).all(scopeId);
     const steps = db.prepare(`SELECT s.id, s.reminder_id, s.title, s.is_checked FROM routine_steps s
       JOIN reminders r ON r.id = s.reminder_id WHERE r.user_id = ? ORDER BY s.position, s.id`).all(scopeId);

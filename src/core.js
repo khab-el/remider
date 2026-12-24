@@ -23,6 +23,12 @@ export function addDays(date, days) {
   return value.toISOString().slice(0, 10);
 }
 
+// Months without the anchor day use their last day; later months return to the anchor.
+export function monthlyDate(year, monthIndex, day) {
+  const last = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(year, monthIndex, Math.min(day, last))).toISOString().slice(0, 10);
+}
+
 export function validDate(date) {
   if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
   const parsed = new Date(`${date}T00:00:00Z`);
@@ -149,6 +155,7 @@ export function openDatabase(path) {
     ['missed_policy', "TEXT NOT NULL DEFAULT 'skip'"],
     ['last_completed_step_id', 'INTEGER'],
     ['notification_cycle', 'INTEGER NOT NULL DEFAULT 0'],
+    ['month_day', 'INTEGER'],
   ]) {
     if (!columns.has(name)) db.exec(`ALTER TABLE reminders ADD COLUMN ${name} ${definition}`);
   }
@@ -263,7 +270,7 @@ function validateReminder(input) {
   if (!title || title.length > 120 || group.length > 60 ||
       !Number.isInteger(intervalDays) || intervalDays < 1 || intervalDays > 3650 ||
       !validDate(input.dueDate) || !['task', 'routine'].includes(kind) ||
-      !['once', 'completion', 'daily', 'weekly', 'weekdays'].includes(repeatMode) ||
+      !['once', 'completion', 'daily', 'weekly', 'weekdays', 'monthly'].includes(repeatMode) ||
       !['skip', 'queue'].includes(missedPolicy) || (kind === 'task' && missedPolicy !== 'skip') ||
       !Array.isArray(weekdays) || weekdays.some(day => !Number.isInteger(day) || day < 0 || day > 6) ||
       new Set(weekdays).size !== weekdays.length || (repeatMode === 'weekdays' && !weekdays.length) ||
@@ -278,6 +285,7 @@ function validateReminder(input) {
   }
   return { title, group, kind, repeatMode, missedPolicy, weekdays: JSON.stringify([...weekdays].sort((a, b) => a - b)),
     reminderTime, intervalDays, dueDate: input.dueDate,
+    monthDay: repeatMode === 'monthly' ? Number(input.dueDate.slice(8)) : null,
     steps: kind === 'routine' ? steps.map(step => step.trim()) : [] };
 }
 
@@ -303,10 +311,10 @@ export function createReminder(db, userId, input) {
   try {
     ensureCategory(db, userId, item.group);
     const result = db.prepare(`INSERT INTO reminders
-      (user_id, title, group_name, interval_days, due_date, kind, repeat_mode, weekdays, reminder_time, missed_policy)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      (user_id, title, group_name, interval_days, due_date, kind, repeat_mode, weekdays, reminder_time, missed_policy, month_day)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(userId, item.title, item.group, item.intervalDays, item.dueDate, item.kind, item.repeatMode,
-        item.weekdays, item.reminderTime, item.missedPolicy);
+        item.weekdays, item.reminderTime, item.missedPolicy, item.monthDay);
     const id = Number(result.lastInsertRowid);
     if (item.kind === 'routine') saveSteps(db, id, item.steps);
     db.exec('COMMIT');
@@ -340,11 +348,15 @@ export function editReminder(db, userId, id, input) {
         throw new InputError('Сначала снимите отметку с одного из оставшихся шагов');
       }
     }
+    // A due date moved to a month's last day must not overwrite the original day, e.g. the 31st.
+    if (item.repeatMode === 'monthly' && current.repeat_mode === 'monthly' && current.due_date === item.dueDate) {
+      item.monthDay = current.month_day;
+    }
     ensureCategory(db, userId, item.group);
     db.prepare(`UPDATE reminders SET title = ?, group_name = ?, interval_days = ?, due_date = ?, repeat_mode = ?,
-      weekdays = ?, reminder_time = ?, missed_policy = ?, version = version + 1 WHERE id = ?`)
+      weekdays = ?, reminder_time = ?, missed_policy = ?, month_day = ?, version = version + 1 WHERE id = ?`)
       .run(item.title, item.group, item.intervalDays, item.dueDate, item.repeatMode, item.weekdays,
-        item.reminderTime, item.missedPolicy, id);
+        item.reminderTime, item.missedPolicy, item.monthDay, id);
     if (item.kind === 'routine' && !current.is_checked) saveSteps(db, id, item.steps);
     db.exec('COMMIT');
   } catch (error) {
@@ -383,6 +395,11 @@ function nextDue(reminder, today) {
   if (reminder.repeat_mode === 'completion') return addDays(today, reminder.interval_days);
   const base = reminder.missed_policy === 'queue' || reminder.due_date > today ? reminder.due_date : today;
   if (reminder.repeat_mode === 'daily') return addDays(base, 1);
+  if (reminder.repeat_mode === 'monthly') {
+    const [year, month] = base.split('-').map(Number);
+    const sameMonth = monthlyDate(year, month - 1, reminder.month_day);
+    return sameMonth > base ? sameMonth : monthlyDate(year, month, reminder.month_day);
+  }
   if (reminder.repeat_mode === 'weekly') {
     const delta = (new Date(`${reminder.due_date}T00:00:00Z`).getUTCDay() - new Date(`${base}T00:00:00Z`).getUTCDay() + 7) % 7;
     return addDays(base, delta || 7);

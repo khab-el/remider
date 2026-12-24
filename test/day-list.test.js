@@ -62,6 +62,13 @@ test('future repeats are forecasts including intervals from the current due date
   assert.deepEqual(entries('2026-01-12'), [[1, true], [2, true]]);
 });
 
+test('monthly forecasts use the day of month or the last day of a short month', () => {
+  const reminder = { id: 1, due_date: '2026-01-31', repeat_mode: 'monthly', month_day: 31 };
+  for (const [date, expected] of [['2026-02-28', true], ['2026-02-27', false], ['2026-03-31', true], ['2026-03-28', false]]) {
+    assert.equal(dayEntries([reminder], [], '2026-01-20', date).length === 1, expected, date);
+  }
+});
+
 test('completion-based forecasts shift with the current due date after early or late completion', () => {
   for (const dueDate of ['2026-01-10', '2026-01-12']) {
     const reminder = { id: 1, due_date: dueDate, repeat_mode: 'completion', interval_days: 5 };

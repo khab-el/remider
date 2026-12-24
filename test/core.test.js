@@ -258,6 +258,19 @@ test('fixed repeat modes preserve cadence after late and early completion', () =
   db.close();
 });
 
+test('monthly repeats keep the day of month and clamp it to short months', () => {
+  const db = openDatabase(':memory:');
+  const tenth = createReminder(db, 1, { title: '10-е', intervalDays: 1, dueDate: '2026-01-10', repeatMode: 'monthly' });
+  assert.equal(completeReminder(db, 1, tenth, '2026-01-10', '2026-01-25', 0), '2026-02-10');
+  const late = createReminder(db, 1, { title: 'Поздно', intervalDays: 1, dueDate: '2026-01-10', repeatMode: 'monthly' });
+  assert.equal(completeReminder(db, 1, late, '2026-01-10', '2026-02-12', 0), '2026-03-10');
+  const last = createReminder(db, 1, { title: '31-е', intervalDays: 1, dueDate: '2026-01-31', repeatMode: 'monthly' });
+  assert.equal(completeReminder(db, 1, last, '2026-01-31', '2026-01-31', 0), '2026-02-28');
+  completeReminder(db, 1, last, '2026-02-28', '2026-02-28', 1, true);
+  assert.equal(db.prepare('SELECT due_date FROM reminders WHERE id = ?').get(last).due_date, '2026-03-31');
+  db.close();
+});
+
 test('routines finish only after all steps and reset on next due while preserving history', () => {
   const db = openDatabase(':memory:');
   const id = createReminder(db, 1, { title: 'Рутина', kind: 'routine', steps: ['Вода', 'Разминка'],

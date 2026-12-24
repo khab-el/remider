@@ -186,6 +186,7 @@ function repeatDescription(reminder) {
   if (reminder.repeat_mode === 'once') return 'без повторения';
   if (reminder.repeat_mode === 'daily') return 'каждый день';
   if (reminder.repeat_mode === 'weekly') return 'каждую неделю';
+  if (reminder.repeat_mode === 'monthly') return `каждый месяц ${reminder.month_day}-го`;
   if (reminder.repeat_mode === 'weekdays') {
     const days = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
     return reminder.weekdays.map(day => days[day]).join(', ');
@@ -660,6 +661,7 @@ function updateFormFields() {
   $('#form-hint').textContent = form.dataset.checked === '1'
     ? 'Чтобы изменить расписание или шаги, сначала снимите галочку.'
     : repeat === 'once' ? 'После выполнения повторений не будет.'
+      : repeat === 'monthly' ? 'Повтор каждый месяц в число первого срока. Если такого дня нет, срок — последний день месяца.'
       : fixed ? 'Следующий срок сохраняет выбранное расписание.' : 'Следующий срок считается от дня выполнения.';
 }
 

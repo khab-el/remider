@@ -5,6 +5,10 @@ function isFutureRepeat(reminder, date) {
   if (reminder.repeat_mode === 'weekly') {
     return day.getUTCDay() === new Date(`${reminder.due_date}T00:00:00Z`).getUTCDay();
   }
+  if (reminder.repeat_mode === 'monthly') {
+    const last = new Date(Date.UTC(day.getUTCFullYear(), day.getUTCMonth() + 1, 0)).getUTCDate();
+    return day.getUTCDate() === Math.min(reminder.month_day, last);
+  }
   if (reminder.repeat_mode === 'completion' && Number.isInteger(reminder.interval_days) && reminder.interval_days > 0) {
     const elapsed = day.valueOf() - new Date(`${reminder.due_date}T00:00:00Z`).valueOf();
     return elapsed % (reminder.interval_days * 86400000) === 0;
